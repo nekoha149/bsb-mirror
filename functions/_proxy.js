@@ -358,6 +358,16 @@ export async function handleBsbRequest(context) {
 
 	if (
 		(method === "GET" || method === "HEAD") &&
+		url.pathname === "/api/servers.json"
+	) {
+		return new Response(null, {
+			status: 302,
+			headers: { Location: "/api/servers", ...corsHeaders() },
+		});
+	}
+
+	if (
+		(method === "GET" || method === "HEAD") &&
 		url.pathname === "/api/servers"
 	) {
 		try {

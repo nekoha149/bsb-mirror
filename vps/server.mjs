@@ -1156,6 +1156,15 @@ export function createMirrorServer(options = {}) {
 			return sendText(res, 503, "DB unavailable", {}, isHead);
 		}
 
+		if ((method === "GET" || isHead) && pathname === "/api/servers.json") {
+			res.writeHead(302, {
+				Location: "/api/servers",
+				...corsHeaders(),
+			});
+			res.end();
+			return;
+		}
+
 		if ((method === "GET" || isHead) && pathname === "/api/servers") {
 			try {
 				const data = await getServerList();
