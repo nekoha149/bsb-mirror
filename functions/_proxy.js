@@ -10,6 +10,12 @@ const DEFAULT_EDGE_CACHE_TTL_SEC = 1200;
 const EDGE_CACHE_NAMESPACE = "bsb-mirror-v1";
 const MAX_EDGE_CACHE_TTL_SEC = 3600;
 
+const SERVER_LIST_URL =
+	"https://testingcf.jsdelivr.net/gh/BilibiliSponsorBlock/server_list/data/servers.json";
+const SERVER_LIST_TTL_MS = 5 * 60 * 1000;
+
+let serverListCache = null;
+
 // 唯讀且適合短時邊緣快取的 API 路徑前綴（/api/update 為版本檢查，保持 no-store）
 const CACHEABLE_PREFIXES = [
 	"/api/skipSegments",
@@ -126,6 +132,64 @@ function corsHeaders(extra = {}) {
 		"X-BSB-Mirror": "bsb-edgeone-mirror",
 		...extra,
 	};
+}
+
+async function getServerList() {
+	const now = Date.now();
+	if (serverListCache && serverListCache.expiresAt > now) {
+		return serverListCache.data;
+	}
+
+	const controller =
+		typeof AbortController === "function" ? new AbortController() : null;
+	const timer = controller
+		? setTimeout(() => controller.abort(), DEFAULT_UPSTREAM_TIMEOUT_MS)
+		: null;
+	let payload;
+	try {
+		const res = await fetch(SERVER_LIST_URL, {
+			headers: { accept: "application/json" },
+			...(controller ? { signal: controller.signal } : {}),
+		});
+		if (!res.ok) {
+			throw new Error(`server list returned HTTP ${res.status}`);
+		}
+		payload = await res.json();
+	} finally {
+		if (timer !== null) clearTimeout(timer);
+	}
+
+	const servers = Array.isArray(payload?.servers) ? payload.servers : [];
+	const primary = servers.find(
+		(s) => s?.role === "primary" && typeof s.url === "string" && s.url,
+	)?.url;
+	if (!primary) {
+		throw new Error("server list has no primary");
+	}
+	const mirrors = [
+		...new Set(
+			servers
+				.filter((s) => s?.role === "mirror" && typeof s.url === "string" && s.url)
+				.map((s) => s.url),
+		),
+	];
+
+	const data = { schemaVersion: 1, primary, mirrors };
+	serverListCache = { expiresAt: now + SERVER_LIST_TTL_MS, data };
+	return data;
+}
+
+function serverListResponse(data, method) {
+	const headers = new Headers({
+		"Content-Type": "application/json; charset=utf-8",
+		"Cache-Control":
+			"public, max-age=300, s-maxage=300, stale-if-error=86400",
+		...corsHeaders(),
+	});
+	return new Response(method === "HEAD" ? null : JSON.stringify(data), {
+		status: 200,
+		headers,
+	});
 }
 
 export function resolveUpstreams(env, method = "GET", isHashRead = false) {
@@ -290,6 +354,32 @@ export async function handleBsbRequest(context) {
 			status: 204,
 			headers: corsHeaders(),
 		});
+	}
+
+	if (
+		(method === "GET" || method === "HEAD") &&
+		url.pathname === "/api/servers"
+	) {
+		try {
+			const data = await getServerList();
+			return serverListResponse(data, method);
+		} catch (err) {
+			return new Response(
+				JSON.stringify({
+					ok: false,
+					error: "server_list_unavailable",
+					detail: err instanceof Error ? err.message : "unknown_error",
+				}),
+				{
+					status: 502,
+					headers: {
+						"Content-Type": "application/json; charset=utf-8",
+						"Cache-Control": "no-store",
+						...corsHeaders(),
+					},
+				},
+			);
+		}
 	}
 
 	const primary = getEnv(env, "BSB_PRIMARY_ORIGIN", "");

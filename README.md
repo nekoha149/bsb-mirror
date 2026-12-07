@@ -179,7 +179,7 @@ server {
 
 ## API、寫入與快取行為
 
-* **相容端點**：`/api/skipSegments`（`?videoID=` 與 `/:prefix` 4–32 位前綴、`cid`、`categories`、`actionTypes`）、`/api/videoLabels`、`/api/lockCategories`、`/api/portVideo`、`/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/ready`、`/api/capabilities`、`/api/status`（含 `/api/status/uptime` 純文字數值回應，直接相容 PiliPlus 等客戶端狀態檢測，無需在 Nginx 額外偽造）、`/mirror`。
+* **相容端點**：`/api/skipSegments`（`?videoID=` 與 `/:prefix` 4–32 位前綴、`cid`、`categories`、`actionTypes`）、`/api/videoLabels`、`/api/lockCategories`、`/api/portVideo`、`/api/overview`、`/api/communityStats`、`/api/leaderboard`、`/api/ready`、`/api/capabilities`、`/api/status`（含 `/api/status/uptime` 純文字數值回應，直接相容 PiliPlus 等客戶端狀態檢測，無需在 Nginx 額外偽造）、`/api/servers`（即時彙整上游 server_list，輸出 `schemaVersion: 1` 的 `primary` / `mirrors`）、`/mirror`。
 * **提交與投票**：上游在線時，寫入請求（`POST /api/skipSegments`、`voteOnSponsorTime`）預設優先轉發給主伺服器；若未設上游或上游斷線（且 `SURVIVAL_WRITES=true`），會改存進本地 SQLite 並立刻在查詢結果合併生效（總票數 `<= -2` 自動隱藏）。本地寫入僅保留在當前節點，不會回推給上游。
 * **EdgeOne 快取規則**：
   * 唯讀端點：函式以 Cache API（非 `default` 命名空間的邊緣函式獨立快取）顯式寫入，預設 `s-maxage=1200`（20 分鐘，404 為 `300`）、`stale-while-revalidate=300, stale-if-error=86400`；只靠 `s-maxage` 響應頭不會讓函式回應進站點快取。快取鍵會規範化參數順序，命中/未命中以 `X-BSB-Cache: hit|miss` 標示，保留 `304 Not Modified`、`ETag` 與 CORS 標頭。

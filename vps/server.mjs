@@ -10,6 +10,12 @@ const MAX_BODY_BYTES = 512 * 1024;
 const MAX_INFLIGHT_SWR = 64;
 const PREFIX_REGEX = /^[0-9a-f]{4,32}$/i;
 const BREAKER_BACKOFF_MS = [60_000, 120_000, 300_000];
+const SERVER_LIST_URL =
+	"https://testingcf.jsdelivr.net/gh/BilibiliSponsorBlock/server_list/data/servers.json";
+const SERVER_LIST_TTL_MS = 5 * 60 * 1000;
+
+let serverListCache = null;
+
 const KV_CACHEABLE_PATHS = new Set([
 	"/api/overview",
 	"/api/communityStats",
@@ -48,6 +54,49 @@ function sendText(res, status, text, extraHeaders = {}, isHead = false) {
 		...corsHeaders(extraHeaders),
 	});
 	res.end(isHead ? undefined : text);
+}
+
+async function getServerList() {
+	const now = Date.now();
+	if (serverListCache && serverListCache.expiresAt > now) {
+		return serverListCache.data;
+	}
+
+	const controller =
+		typeof AbortController === "function" ? new AbortController() : null;
+	const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+	let payload;
+	try {
+		const res = await fetch(SERVER_LIST_URL, {
+			headers: { accept: "application/json" },
+			...(controller ? { signal: controller.signal } : {}),
+		});
+		if (!res.ok) {
+			throw new Error(`server list returned HTTP ${res.status}`);
+		}
+		payload = await res.json();
+	} finally {
+		if (timer !== null) clearTimeout(timer);
+	}
+
+	const servers = Array.isArray(payload?.servers) ? payload.servers : [];
+	const primary = servers.find(
+		(s) => s?.role === "primary" && typeof s.url === "string" && s.url,
+	)?.url;
+	if (!primary) {
+		throw new Error("server list has no primary");
+	}
+	const mirrors = [
+		...new Set(
+			servers
+				.filter((s) => s?.role === "mirror" && typeof s.url === "string" && s.url)
+				.map((s) => s.url),
+		),
+	];
+
+	const data = { schemaVersion: 1, primary, mirrors };
+	serverListCache = { expiresAt: now + SERVER_LIST_TTL_MS, data };
+	return data;
 }
 
 async function readBodyBuffer(req, maxBytes = MAX_BODY_BYTES) {
@@ -1105,6 +1154,35 @@ export function createMirrorServer(options = {}) {
 				);
 			}
 			return sendText(res, 503, "DB unavailable", {}, isHead);
+		}
+
+		if ((method === "GET" || isHead) && pathname === "/api/servers") {
+			try {
+				const data = await getServerList();
+				return sendJson(
+					res,
+					200,
+					data,
+					{
+						"Cache-Control":
+							"public, max-age=300, s-maxage=300, stale-if-error=86400",
+						"X-BSB-Data-Source": "server-list",
+					},
+					isHead,
+				);
+			} catch (err) {
+				return sendJson(
+					res,
+					502,
+					{
+						ok: false,
+						error: "server_list_unavailable",
+						detail: err instanceof Error ? err.message : "unknown_error",
+					},
+					{},
+					isHead,
+				);
+			}
 		}
 
 		if ((method === "GET" || isHead) && pathname === "/api/capabilities") {
