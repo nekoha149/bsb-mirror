@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import zlib from "node:zlib";
@@ -1206,8 +1207,51 @@ test("Syncer & Server: SYNC_MODE=dump imports zip in 1 request and uses ETag 304
 	}
 });
 
+test("CLI entry points run through an app directory symlink", async (t) => {
+	const tmpDir = makeTempDir("bsb-cli-symlink-");
+	t.after(() => removeDir(tmpDir));
+	const appDir = path.join(tmpDir, "app");
+	fs.symlinkSync(path.resolve("vps"), appDir, "dir");
+	const env = {
+		...process.env,
+		DATA_DIR: path.join(tmpDir, "data"),
+		DB_PATH: path.join(tmpDir, "data", "bsb-mirror.sqlite"),
+		HOST: "127.0.0.1",
+		PORT: "0",
+		UPSTREAM_PRIMARY: "",
+		SYNC_ENABLED: "false",
+	};
+	const missing = spawnSync(process.execPath, [path.join(appDir, "import-csv.mjs"), path.join(tmpDir, "missing.zip")], { env, encoding: "utf8" });
+	assert.equal(missing.status, 1);
+	assert.match(missing.stderr, /Input path does not exist/);
+
+	fs.writeFileSync(path.join(tmpDir, "lockCategories.csv"), "videoID,category\nBVtest,sponsor\n");
+	const imported = spawnSync(process.execPath, [path.join(appDir, "import-csv.mjs"), tmpDir], { env, encoding: "utf8" });
+	assert.equal(imported.status, 0, imported.stderr);
+	assert.equal(JSON.parse(imported.stdout).locksImported, 1);
+
+	const synced = spawnSync(process.execPath, [path.join(appDir, "sync.mjs"), "--once", "--upstream", "http://127.0.0.1:1"], { env, encoding: "utf8" });
+	assert.equal(synced.status, 1);
+	assert.match(synced.stderr, /Refusing to scan all 65,536 prefixes/);
+
+	const server = spawn(process.execPath, [path.join(appDir, "server.mjs")], { env });
+	await new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error("Server did not start through app symlink")), 5000);
+		t.after(() => clearTimeout(timer));
+		server.once("error", reject);
+		server.once("exit", (code) => reject(new Error(`Server exited before listening: ${code}`)));
+		server.stdout.on("data", (data) => {
+			if (data.toString().includes("[bsb-mirror] Listening on")) resolve();
+		});
+		t.after(() => new Promise((done) => {
+			if (server.exitCode !== null) return done();
+			server.once("exit", done);
+			server.kill("SIGTERM");
+		}));
+	});
+});
+
 test("Syncer CLI: refuses implicit 65,536-prefix crawl without --full-crawl or explicit range", async () => {
-	const { spawnSync } = await import("node:child_process");
 	const res = spawnSync(
 		process.execPath,
 		["vps/sync.mjs", "--once", "--upstream", "http://127.0.0.1:1"],

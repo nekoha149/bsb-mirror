@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -1519,7 +1520,7 @@ export function createMirrorServer(options = {}) {
 
 const isCliEntry =
 	process.argv[1] &&
-	import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+	import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
 
 if (isCliEntry) {
 	const instance = createMirrorServer();
