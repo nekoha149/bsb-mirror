@@ -1,6 +1,6 @@
 # SponsorBlock 相容 API 鏡像與獨立節點
 
-開源、零預設第三方上游的 B 站影片分段跳過 API 鏡像與獨立節點方案，包含 **Tencent EdgeOne 邊緣代理**與**獨立 VPS 持久層**（示範站：`bsb.nkbe.top`）。
+开源、零预设第三方上游的 B 站视频分段跳过 API 镜像与独立节点方案，包含 **Tencent EdgeOne 边缘代理**、**Vercel 代理**与**独立 VPS 持久层**（示范站：`bsb.nkbe.top`）。
 
 本倉庫不內建任何第三方上游位址，未設定時不會主動連線外部站點。所有上游均由部署者透過環境變數或設定檔自行指定；留空時，VPS 端會直接以純本地模式運行。
 
@@ -17,7 +17,7 @@
 
 ## 元件與用法
 
-倉庫拆成兩部分，可以單獨跑，也可以串在一起用：
+仓库分成三部分，可以单独运行，也可以串联使用：
 
 1. **獨立 VPS 鏡像（`vps/`）**
    只用到 Node.js 22+ 內建的 `node:sqlite` 與 `node:http`，不依賴 Docker、PostgreSQL、Redis，也不需要 `npm install`。
@@ -25,6 +25,8 @@
    * **上游同步模式**：填入自訂的 `UPSTREAM_PRIMARY` 後預設採 **按需回源 + 本地 SQLite 持久快取 + 背景 SWR（強 ETag `304`）**（`SYNC_MODE=on-demand`），**不會**週期性掃描 65,536 個前綴造成上游負擔；主站連不上時自動改由本地 SQLite 接手查詢。如需全庫預熱或定期同步，建議使用 `bsb-mirrorctl import` 匯入 `database.zip`，或設定 `SYNC_DUMP_URL`（每次僅發 1 個條件 `304` 請求下載同步）。
 2. **EdgeOne 邊緣代理（`functions/`）**
    部署在 Tencent EdgeOne Makers，負責邊緣快取（Cache API 顯式寫入，預設 20 分鐘、`stale-if-error=86400`）與多上游故障切換。未填任何上游環境變數時，`/api/*` 會直接回傳 `503 upstream_not_configured`。
+3. **Vercel 代理（`vercel/`）**
+   使用 Vercel Node.js Function，复用 `functions/_proxy.js` 的代理与上游逻辑，并将缓存策略提供给 Vercel CDN。部署设置与平台限制见 [`vercel/README.md`](vercel/README.md)。
 
 ```text
 Client / BiliFlashDrop
@@ -209,6 +211,11 @@ bsb-mirror/
 │   ├── index.js               # `/`
 │   ├── mirror.js              # `/mirror`
 │   └── api/[[default]].js     # `/api/*`
+├── vercel/                    # Vercel Node.js Function 与部署配置
+│   ├── api/index.mjs          # 共用代理入口
+│   ├── vercel.json            # Vercel 路由配置
+│   ├── README.md              # 部署说明
+│   └── test.mjs               # 入口与路由测试
 └── vps/                       # 獨立 VPS 鏡像與本地 SQLite 引擎
     ├── db.mjs                 # node:sqlite + gzip 快照、本地分段與投票
     ├── sync.mjs               # 斷點續傳全庫同步（強 ETag 304、限速、磁碟保護）
@@ -222,4 +229,5 @@ bsb-mirror/
 
 ```bash
 node --test vps/test.mjs
+node --test vercel/test.mjs
 ```

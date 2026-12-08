@@ -1,0 +1,12 @@
+{
+	"framework": null,
+	"installCommand": "",
+	"buildCommand": "",
+	"outputDirectory": "public",
+	"rewrites": [
+		{ "source": "/", "destination": "/api/index" },
+		{ "source": "/mirror", "destination": "/api/index" },
+		{ "source": "/mirror/", "destination": "/api/index" },
+		{ "source": "/api/:path*", "destination": "/api/index" }
+	]
+}
