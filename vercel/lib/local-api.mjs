@@ -30,7 +30,11 @@ export const SUPPORTED_ENDPOINTS = [
 	"/api/segmentInfo",
 	"/api/voteOnSponsorTime",
 	"/api/viewedVideoSponsorTime",
+	"/api/update",
 ];
+
+const UPDATE_CACHE_KEY = "api/update";
+const UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
 
 export function corsHeaders(extra = {}) {
 	return {
@@ -192,6 +196,9 @@ export function createLocalApi({
 		.map((item) => item.trim())
 		.filter(Boolean);
 
+	// 最近一次回源结果，供 /api/status 的 upstreamHealthy 如实反映
+	let lastRefresh = null;
+
 	function describe() {
 		return {
 			mode,
@@ -245,11 +252,13 @@ export function createLocalApi({
 					normalizeStrongEtag(res.headers.get("etag")),
 					now(),
 				);
+				lastRefresh = { at: now(), ok: true, prefix: prefix4 };
 				return true;
 			} catch {
 				continue;
 			}
 		}
+		lastRefresh = { at: now(), ok: false, prefix: prefix4 };
 		return false;
 	}
 
@@ -675,28 +684,67 @@ export function createLocalApi({
 		);
 	}
 
+	// /api/update 与其他元数据端点同样不透传：回源一次，存进 kv_cache，之后由本地回应
+	async function handleUpdate({ url, method, scopedEnv, skipCache }) {
+		const cached = await db.getKvCache(UPDATE_CACHE_KEY);
+		const fresh = cached && now() - cached.updatedAt <= UPDATE_TTL_MS;
+
+		if (!fresh || skipCache) {
+			const upstreams = resolveUpstreams(scopedEnv, "GET", true);
+			for (const { origin } of upstreams) {
+				try {
+					const res = await fetchUpstream(`${origin}/api/update`, {
+						headers: { accept: "application/json" },
+					});
+					if (!res.ok) continue;
+					const text = await res.text();
+					JSON.parse(text); // 只缓存合法 JSON
+					await db.putKvCache(
+						UPDATE_CACHE_KEY,
+						res.status,
+						res.headers.get("content-type") || "application/json; charset=utf-8",
+						text,
+						res.headers.get("etag"),
+						now(),
+					);
+					return jsonResponse(JSON.parse(text), {
+						method,
+						headers: {
+							"Cache-Control": "public, max-age=300, s-maxage=600",
+							"X-BSB-Data-Source": "local-db",
+						},
+					});
+				} catch {
+					continue;
+				}
+			}
+			if (cached) return serveCachedUpdate(cached, method);
+			return jsonResponse(
+				{ ok: false, error: "upstream_unavailable" },
+				{ status: 502, method, headers: { "Cache-Control": "no-store" } },
+			);
+		}
+
+		return serveCachedUpdate(cached, method);
+	}
+
+	function serveCachedUpdate(cached, method) {
+		return new Response(method === "HEAD" ? null : cached.body.toString("utf8"), {
+			status: cached.status,
+			headers: {
+				"Content-Type": cached.contentType,
+				"Cache-Control": "public, max-age=300, s-maxage=600",
+				...(cached.etag ? { ETag: cached.etag } : {}),
+				...corsHeaders({ "X-BSB-Data-Source": "local-db" }),
+			},
+		});
+	}
+
 	async function ownApi({ request, url, method, body, skipCache, env: callEnv }) {
 		const isRead = method === "GET" || method === "HEAD";
 		const pathname = url.pathname;
 		// 上游链按请求级 env 解析，方便部署后热改变量
 		const scopedEnv = callEnv || env;
-
-		if (pathname === "/api/ready") {
-			let dbOk = false;
-			try {
-				dbOk = await db.ping();
-			} catch {
-				dbOk = false;
-			}
-			return jsonResponse(
-				{ ok: dbOk, ready: dbOk, role: "mirror", storage: describe() },
-				{
-					status: dbOk ? 200 : 503,
-					method,
-					headers: { "Cache-Control": "no-store" },
-				},
-			);
-		}
 
 		if (pathname === "/api/skipSegments" || prefixFromPath(pathname) !== null) {
 			if (isRead) {
@@ -706,6 +754,10 @@ export function createLocalApi({
 				return handleSubmit({ request, url, method, body, scopedEnv });
 			}
 			return deny(pathname, method);
+		}
+
+		if (pathname === "/api/update" && isRead) {
+			return handleUpdate({ url, method, scopedEnv, skipCache });
 		}
 
 		if (pathname === "/api/segmentInfo" && isRead) {
@@ -741,10 +793,22 @@ export function createLocalApi({
 		return deny(pathname, method);
 	}
 
+	async function statusExtra() {
+		const stats = await db.getStats();
+		return {
+			storage: "turso",
+			...stats,
+			upstreamHealthy: lastRefresh ? lastRefresh.ok : null,
+			lastRefreshAt: lastRefresh ? lastRefresh.at : null,
+			lastRefreshPrefix: lastRefresh ? lastRefresh.prefix : null,
+		};
+	}
+
 	return {
 		ownsApi: true,
 		mode,
 		describe,
+		statusExtra,
 		ownApi,
 		db,
 		// 兼容共享代理的旧钩子：node 模式下只会走 ownApi

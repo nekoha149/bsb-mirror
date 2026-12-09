@@ -80,6 +80,7 @@ printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
 | `/api/servers`、`/api/servers.json` | 从公开 server_list 聚合，不碰上游 |
 | `/api/skipSegments`、`/api/skipSegments/:hashPrefix` | 读本地库；快照过期才回源一个 prefix 写库 |
 | `/api/segmentInfo` | 读本地 `local_segments` |
+| `/api/update` | 回源一次版本信息存进 `kv_cache`（TTL 6h），之后由本地回应；`X-SKIP-CACHE: 1` 强制刷新 |
 | `POST /api/skipSegments` | 先中继给权威上游；上游挂了才落本地库（`BSB_SURVIVAL_WRITES`） |
 | `/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime` | 同上，中继优先、本地兜底 |
 | 其他 `/api/*` | `501 endpoint_not_implemented`，除非在 `BSB_RELAY_PATHS` 里显式声明 |
@@ -90,6 +91,7 @@ printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
 - **回源**：仅在快照缺失或超过 `BSB_DB_MAX_AGE_SEC` 时，向 `BSB_UPSTREAMS` 请求 `/api/skipSegments/<prefix4>`，把结果写进 `prefix_snapshots` 后**由本地重新组装响应**。上游的 body、状态码、`Content-Type` 都不会被原样转发。
 - **写**：提交与投票必须到达权威服务器，所以先中继（保留 `Authorization`）；上游不可用且允许 `BSB_SURVIVAL_WRITES` 时落 `local_segments` / `local_votes`，读请求会把票数增量叠加、过滤 `votes <= -2`。
 - **中继白名单**：`BSB_RELAY_PATHS=/api/update,/api/overview` 这类显式声明才会中继，响应仍由本节点重新包装（`Cache-Control: no-store`、`X-BSB-Data-Source: upstream-relay`）。
+- **`/api/status` 字段与 bsb-server 完全一致**（`uptime`、`commit`、`db`、`startTime`、`processTime`、`redisProcessTime`、`loadavg`、`connections`、`statusRequests`、`hostname`、`postgresStats`、`postgresPrivateStats`、`redisStats`、`role`），镜像没有 Postgres/Redis 时这些子对象保留但全为 0；另加 `upstreamConfigured`、`upstreamHealthy`、`sync` 等 vps 侧同名字段。支持 `/api/status/:field`。`/api/ready` 与上游一样返回纯文本 `OK`。
 - 上游的 `role: "primary"`、`postgresStats`、`commit` 等身份信息一律不外露。
 - 响应仍带 `X-BSB-Mirror: bsb-vercel-mirror` 与 `X-BSB-Data-Source`（`upstream-*` 或 `local-db`），并把 `Cache-Control` 同步到 `Vercel-CDN-Cache-Control`。
 

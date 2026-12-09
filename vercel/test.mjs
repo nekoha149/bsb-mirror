@@ -56,11 +56,52 @@ test("Vercel 入口：节点模式，不配置持久层就明确报错", async (
 
 		const status = await request("/api/status");
 		const statusBody = await status.json();
+		// bsb-server 规范字段一个都不能少
+		for (const field of [
+			"uptime",
+			"commit",
+			"db",
+			"startTime",
+			"processTime",
+			"redisProcessTime",
+			"loadavg",
+			"connections",
+			"statusRequests",
+			"hostname",
+			"postgresStats",
+			"postgresPrivateStats",
+			"redisStats",
+			"role",
+		]) {
+			assert.ok(field in statusBody, `缺少字段 ${field}`);
+		}
 		assert.equal(statusBody.role, "mirror");
-		assert.equal(statusBody.postgresStats, undefined);
-		assert.equal(statusBody.commit, undefined);
+		assert.equal(statusBody.db, 47);
+		assert.deepEqual(statusBody.postgresStats.pool, { total: 0, idle: 0, waiting: 0 });
+		assert.deepEqual(Object.keys(statusBody.redisStats).sort(), [
+			"activeRequests",
+			"avgReadTime",
+			"avgWriteTime",
+			"lastInvalidation",
+			"lastInvalidationMessage",
+			"memoryCacheHits",
+			"memoryCacheLength",
+			"memoryCacheSize",
+			"memoryCacheTotalHits",
+			"writeRequests",
+		]);
+		assert.equal(typeof statusBody.uptime, "number");
+		assert.ok(statusBody.statusRequests >= 1);
+
+		const uptimeField = await request("/api/status/uptime");
+		assert.equal(uptimeField.status, 200);
+		assert.match(await uptimeField.text(), /^\d+\.\d{3}$/);
+		const roleField = await request("/api/status/role");
+		assert.equal(await roleField.text(), '"mirror"');
+
 		const mirror = await (await request("/mirror")).json();
 		assert.equal(mirror.role, "mirror");
+		assert.equal(mirror.db, 47);
 	});
 });
 
@@ -534,12 +575,56 @@ test("节点模式：自己回应所有 /api，回源只写库不透传", async 
 		assert.equal(await stack.db.getLocalSegmentsByVideo(SEED_VIDEO).then((r) => r.length), 0);
 	});
 
-	await t.test("ready 反映数据库可用性", async () => {
+	await t.test("/api/update 走数据源 + 本地缓存，第二次不再回源", async () => {
+		const stack = createLocalStack();
+		let fetchCount = 0;
+		t.mock.method(globalThis, "fetch", async () => {
+			fetchCount += 1;
+			return new Response(
+				JSON.stringify({
+					channel: "stable",
+					version: "9.9.9",
+					releaseUrl: "https://example/releases/9.9.9",
+					publishedAt: "2026-01-01T00:00:00.000Z",
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		});
+		const env = { BSB_UPSTREAMS: "https://alive.example" };
+		const call = () =>
+			handleBsbRequest({
+				request: new Request("https://mirror.example/api/update"),
+				env,
+				localApi: stack.localApi,
+			});
+
+		const first = await call();
+		assert.equal(first.status, 200);
+		assert.equal(first.headers.get("x-bsb-data-source"), "local-db");
+		assert.equal((await first.json()).version, "9.9.9");
+		assert.equal(fetchCount, 1);
+
+		const second = await call();
+		assert.equal(second.status, 200);
+		assert.equal((await second.json()).version, "9.9.9");
+		assert.equal(fetchCount, 1, "TTL 内不应再回源");
+
+		const forced = await handleBsbRequest({
+			request: new Request("https://mirror.example/api/update", {
+				headers: { "X-SKIP-CACHE": "1" },
+			}),
+			env,
+			localApi: stack.localApi,
+		});
+		assert.equal(forced.status, 200);
+		assert.equal(fetchCount, 2, "X-SKIP-CACHE 应强制回源");
+	});
+
+	await t.test("ready 与 bsb-server 一致返回纯文本", async () => {
 		const res = await local("/api/ready");
 		assert.equal(res.status, 200);
-		const body = await res.json();
-		assert.equal(body.ready, true);
-		assert.equal(body.role, "mirror");
+		assert.equal(await res.text(), "OK");
+		assert.equal(res.headers.get("content-type"), "text/plain; charset=utf-8");
 	});
 });
 

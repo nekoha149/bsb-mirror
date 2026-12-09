@@ -340,6 +340,57 @@ export function createMirrorDb(driver, options = {}) {
 		return map;
 	}
 
+	async function getKvCache(cacheKey) {
+		await ensureSchema();
+		const rows = await driver.all(
+			"SELECT status, content_type, payload_gz, etag, updated_at FROM kv_cache WHERE cache_key = ?",
+			[cacheKey],
+		);
+		const row = rows[0];
+		if (!row) return null;
+		const body = zlib.gunzipSync(Buffer.from(row.payload_gz));
+		return {
+			status: Number(row.status) || 200,
+			contentType: row.content_type || "application/json; charset=utf-8",
+			body,
+			etag: row.etag || null,
+			updatedAt: Number(row.updated_at) || 0,
+		};
+	}
+
+	async function putKvCache(
+		cacheKey,
+		status,
+		contentType,
+		bodyBuf,
+		etag = null,
+		timestamp = now(),
+	) {
+		await ensureSchema();
+		const raw = Buffer.isBuffer(bodyBuf)
+			? bodyBuf
+			: Buffer.from(String(bodyBuf), "utf8");
+		const gz = zlib.gzipSync(raw, { level: 4 });
+		await driver.run(
+			`INSERT INTO kv_cache (cache_key, status, content_type, payload_gz, etag, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(cache_key) DO UPDATE SET
+				status = excluded.status,
+				content_type = excluded.content_type,
+				payload_gz = excluded.payload_gz,
+				etag = excluded.etag,
+				updated_at = excluded.updated_at`,
+			[
+				cacheKey,
+				Number(status) || 200,
+				contentType || "application/json; charset=utf-8",
+				gz,
+				normalizeStrongEtag(etag),
+				timestamp,
+			],
+		);
+	}
+
 	async function getMeta(key, defaultValue = null) {
 		await ensureSchema();
 		const rows = await driver.all("SELECT value FROM meta WHERE key = ?", [key]);
@@ -395,6 +446,8 @@ export function createMirrorDb(driver, options = {}) {
 		getVoteDelta,
 		applyLocalVote,
 		getLocalVotesMap,
+		getKvCache,
+		putKvCache,
 		getMeta,
 		setMeta,
 		getStats,

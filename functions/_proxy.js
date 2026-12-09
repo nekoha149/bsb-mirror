@@ -364,8 +364,23 @@ function mirrorJsonResponse(payload, method, { cacheControl, dataSource } = {}) 
 	});
 }
 
-// 本代理始终是镜像节点：/api/capabilities 不能被上游的 role=primary 冒充
-export function buildCapabilities({ env, localApi } = {}) {
+// bsb-server /api/* 响应的字段集合（镜像必须保持一致，不能省字段）
+const DB_SCHEMA_VERSION = 47;
+const SKIP_SEGMENTS_PREFIX_TOTAL = 65536;
+
+let statusRequestCount = 0;
+
+async function readRuntimeOs() {
+	try {
+		const os = await import("node:os");
+		return { loadavg: os.loadavg().slice(1), hostname: os.hostname() };
+	} catch {
+		// EdgeOne / 边缘运行时没有 node:os
+		return { loadavg: [0, 0], hostname: "" };
+	}
+}
+
+function buildCapabilities({ env, localApi, stats = null } = {}) {
 	const upstreams = resolveUpstreams(env, "GET", true);
 	const storage = localApi?.describe ? localApi.describe() : null;
 	return {
@@ -373,11 +388,13 @@ export function buildCapabilities({ env, localApi } = {}) {
 		role: "mirror",
 		readOnly: false,
 		writePolicy: "upstream-proxy",
-		dataSource: storage ? "mirror+turso" : "mirror",
+		dataSource: storage ? "mirror" : "mirror",
 		upstreamConfigured: upstreams.length > 0,
-		localSurvivalWrites: storage ? Boolean(storage.survivalWrites) : false,
-		upstreams: upstreams.map(({ label, origin }) => ({ label, origin })),
+		upstreamHealthy: stats?.upstreamHealthy ?? null,
+		survivalMode: stats?.upstreamHealthy === false,
+		survivalWrites: storage ? Boolean(storage.survivalWrites) : false,
 		storage,
+		upstreams: upstreams.map(({ label, origin }) => ({ label, origin })),
 		cidReplacement: {
 			reporting: false,
 			endpoint: "/api/cidReplacement",
@@ -394,19 +411,134 @@ export function buildCapabilities({ env, localApi } = {}) {
 	};
 }
 
-export function buildStatus({ env, localApi, url } = {}) {
+function emptyTimings() {
+	return {
+		activeRequests: 0,
+		avgReadTime: 0,
+		avgWriteTime: 0,
+		avgFailedTime: 0,
+		pool: { total: 0, idle: 0, waiting: 0 },
+	};
+}
+
+export async function buildStatusPayload({ env, localApi, url } = {}) {
+	statusRequestCount += 1;
+	const osInfo = await readRuntimeOs();
 	const upstreams = resolveUpstreams(env, "GET", true);
 	const storage = localApi?.describe ? localApi.describe() : null;
+	let stats = null;
+	if (localApi?.statusExtra) {
+		try {
+			stats = await localApi.statusExtra();
+		} catch {
+			stats = null;
+		}
+	}
+
+	const endpoints = stats?.endpoints || {};
+	const skipSynced = endpoints.skipSegments?.prefixes || 0;
+	const skipItems = endpoints.skipSegments?.items || 0;
+	const memoryRssMB = (() => {
+		try {
+			const usage = globalThis.process?.memoryUsage?.();
+			return usage ? Number((usage.rss / (1024 * 1024)).toFixed(2)) : 0;
+		} catch {
+			return 0;
+		}
+	})();
+
 	return {
-		service: "BSB Edge Mirror Proxy",
+		// ---- bsb-server /api/status 标准字段 ----
+		uptime: Number(((Date.now() - PROCESS_STARTED_AT) / 1000).toFixed(3)),
+		commit: env?.VERCEL_GIT_COMMIT_SHA || env?.BSB_COMMIT || env?.GIT_COMMIT || "",
+		db: DB_SCHEMA_VERSION,
+		startTime: PROCESS_STARTED_AT,
+		processTime: 0,
+		redisProcessTime: 0,
+		loadavg: osInfo.loadavg,
+		connections: 1,
+		statusRequests: statusRequestCount,
+		hostname: osInfo.hostname || (url ? url.hostname : ""),
+		// 镜像节点没有 Postgres / Redis，但字段必须保留（全部为 0）
+		postgresStats: emptyTimings(),
+		postgresPrivateStats: emptyTimings(),
+		redisStats: {
+			activeRequests: 0,
+			writeRequests: 0,
+			avgReadTime: 0,
+			avgWriteTime: 0,
+			memoryCacheHits: 0,
+			memoryCacheTotalHits: 0,
+			memoryCacheLength: 0,
+			memoryCacheSize: 0,
+			lastInvalidation: 0,
+			lastInvalidationMessage: 0,
+		},
 		role: "mirror",
+
+		// ---- 镜像扩展字段（与 vps/server.mjs 的 buildStatusPayload 对齐）----
+		service: "BSB Mirror Node",
 		host: url ? url.hostname : null,
-		uptime: Math.round((Date.now() - PROCESS_STARTED_AT) / 1000),
 		configured: upstreams.length > 0 || Boolean(storage),
 		upstreamConfigured: upstreams.length > 0,
+		upstreamPrimary: upstreams[0]?.origin ?? null,
+		upstreamHealthy: stats?.upstreamHealthy ?? null,
+		survivalMode: stats?.upstreamHealthy === false,
+		survivalWrites: storage ? Boolean(storage.survivalWrites) : false,
+		serveStrategy: storage ? "local-db" : "none",
+		lastRefreshAt: stats?.lastRefreshAt ?? null,
+		lastRefreshPrefix: stats?.lastRefreshPrefix ?? null,
 		upstreams: upstreams.map(({ label, origin }) => ({ label, origin })),
 		storage,
+		sync: {
+			mode: "on-demand",
+			skipSegmentsSynced: skipSynced,
+			skipSegmentsTotal: SKIP_SEGMENTS_PREFIX_TOTAL,
+			skipSegmentsCoveragePct: Number(
+				((skipSynced / SKIP_SEGMENTS_PREFIX_TOTAL) * 100).toFixed(2),
+			),
+			skipSegmentsItems: skipItems,
+			videoLabelsSynced: endpoints.videoLabels?.prefixes || 0,
+			lockCategoriesSynced: endpoints.lockCategories?.prefixes || 0,
+			portVideoSynced: endpoints.portVideo?.prefixes || 0,
+			sync200Count: 0,
+			sync304Count: 0,
+			lastFullSyncAt: null,
+			lastDumpSyncAt: null,
+			worker: { running: false, mode: "on-demand" },
+		},
+		localSegments: stats?.localSegments ?? 0,
+		localVotes: stats?.localVotes ?? 0,
+		kvEntries: 0,
+		memoryRssMB,
+		// Turso 不暴露库文件大小，字段保留但为 null
+		dbSizeMB: null,
+		walSizeMB: null,
 	};
+}
+
+function statusFieldResponse(statusObj, field, method) {
+	if (!Object.prototype.hasOwnProperty.call(statusObj, field)) {
+		return null;
+	}
+	const value = statusObj[field];
+	if (field === "uptime") {
+		return new Response(
+			method === "HEAD" ? null : Number(value).toFixed(3),
+			{
+				status: 200,
+				headers: {
+					"Content-Type": "text/plain; charset=utf-8",
+					"Cache-Control": "no-store",
+					...corsHeaders({ "X-BSB-Data-Source": "mirror-status" }),
+				},
+			},
+		);
+	}
+	return mirrorJsonResponse(value, method, {
+		cacheControl: "no-store",
+		dataSource: "mirror-status",
+	});
 }
 
 export async function handleBsbRequest(context) {
@@ -463,88 +595,84 @@ export async function handleBsbRequest(context) {
 	const vpsOrigin = getEnv(env, "BSB_VPS_ORIGIN", "");
 	const mode = getRawEnv(env, "BSB_MIRROR_MODE", "primary-first").toLowerCase();
 
-	if (url.pathname === "/" || url.pathname === "") {
+	if (url.pathname === "/" || url.pathname === "/") {
 		const redirectTarget = rootRedirect || (primary ? `${primary}/` : "");
 		if (redirectTarget) {
 			return Response.redirect(redirectTarget, 302);
 		}
-		const upstreams = resolveUpstreams(env, "GET", true);
-		return new Response(
-			method === "HEAD"
-				? null
-				: JSON.stringify(
-						{
-							service: "BSB Edge Mirror Proxy",
-							host: url.hostname,
-							configured: upstreams.length > 0 || Boolean(localApi),
-							storage: localApi && localApi.describe ? localApi.describe() : null,
-							upstreams,
-							...(upstreams.length === 0
-								? {
-										hint: "Set BSB_PRIMARY_ORIGIN, BSB_VPS_ORIGIN, or BSB_UPSTREAMS in environment variables.",
-									}
-								: {}),
-						},
-						null,
-						2,
-					),
-			{
-				status: 200,
-				headers: {
-					"Content-Type": "application/json; charset=utf-8",
-					"Cache-Control": "no-store",
-					...corsHeaders(),
-				},
-			},
-		);
+		const statusObj = await buildStatusPayload({ env, localApi, url });
+		return mirrorJsonResponse(statusObj, method, {
+			cacheControl: "no-store",
+			dataSource: "mirror-status",
+		});
 	}
 
 	if (url.pathname === "/mirror" || url.pathname === "/mirror/") {
-		const mirrorUpstreams = resolveUpstreams(env, "GET", true);
-		const info = {
-			service: "BSB Edge Mirror Proxy",
-			host: url.hostname,
-			mode,
-			role: "mirror",
-			configured: mirrorUpstreams.length > 0 || Boolean(localApi),
-			storage: localApi && localApi.describe ? localApi.describe() : null,
-			upstreams: mirrorUpstreams,
-			hasIndependentVps: Boolean(vpsOrigin),
-			endpoints: {
-				capabilities: "/api/capabilities",
-				ready: "/api/ready",
-				status: "/api/status",
-				skipSegments: "/api/skipSegments/:hashPrefix",
-			},
-		};
-		return new Response(
-			method === "HEAD" ? null : JSON.stringify(info, null, 2),
+		const statusObj = await buildStatusPayload({ env, localApi, url });
+		return mirrorJsonResponse(
 			{
-				status: 200,
-				headers: {
-					"Content-Type": "application/json; charset=utf-8",
-					"Cache-Control": "public, max-age=60",
-					...corsHeaders(),
+				service: "BSB Mirror Node",
+				...statusObj,
+				hasIndependentVps: Boolean(vpsOrigin),
+				endpoints: {
+					capabilities: "/api/capabilities",
+					ready: "/api/ready",
+					status: "/api/status",
+					statusField: "/api/status/:field",
+					skipSegments: "/api/skipSegments/:hashPrefix",
+					segmentInfo: "/api/segmentInfo",
+					vote: "/api/voteOnSponsorTime",
 				},
 			},
+			method,
+			{ cacheControl: "public, max-age=60", dataSource: "mirror-status" },
 		);
 	}
 
 	if (method === "GET" || method === "HEAD") {
 		if (url.pathname === "/api/capabilities") {
-			return mirrorJsonResponse(
-				buildCapabilities({ env, localApi }),
-				method,
-				{
-					cacheControl: "public, max-age=60, s-maxage=60",
-					dataSource: "mirror-capabilities",
-				},
-			);
+			let capsStats = null;
+			if (localApi?.statusExtra) {
+				try {
+					capsStats = await localApi.statusExtra();
+				} catch {
+					capsStats = null;
+				}
+			}
+			return mirrorJsonResponse(buildCapabilities({ env, localApi, stats: capsStats }), method, {
+				cacheControl: "public, max-age=60, s-maxage=60",
+				dataSource: "mirror-capabilities",
+			});
 		}
-		if (url.pathname === "/api/status") {
-			return mirrorJsonResponse(buildStatus({ env, localApi, url }), method, {
+		if (
+			url.pathname === "/api/status" ||
+			url.pathname.startsWith("/api/status/")
+		) {
+			const statusObj = await buildStatusPayload({ env, localApi, url });
+			const field = url.pathname.slice("/api/status/".length);
+			if (field) {
+				const single = statusFieldResponse(statusObj, field, method);
+				if (single) return single;
+			}
+			return mirrorJsonResponse(statusObj, method, {
 				cacheControl: "no-store",
 				dataSource: "mirror-status",
+			});
+		}
+		if (url.pathname === "/api/ready" && localApi) {
+			let ok = false;
+			try {
+				ok = localApi ? await localApi.db.ping() : false;
+			} catch {
+				ok = false;
+			}
+			return new Response(method === "HEAD" ? null : ok ? "OK" : "DB unavailable", {
+				status: ok ? 200 : 503,
+				headers: {
+					"Content-Type": "text/plain; charset=utf-8",
+					"Cache-Control": "no-store",
+					...corsHeaders({ "X-BSB-Data-Source": "mirror-status" }),
+				},
 			});
 		}
 	}
