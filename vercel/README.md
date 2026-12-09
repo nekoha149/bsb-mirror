@@ -77,6 +77,7 @@ printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
 - **`local-first`**：`BSB_DB_MAX_AGE_SEC` 内的快照直接回应，未命中再回源，并把结果写回数据库。
 - **写入**：上游可用时写请求照常转发；全挂时 `POST /api/skipSegments`、`/api/voteOnSponsorTime` 落到 `local_segments` / `local_votes`，随后读请求会把本地分段与快照合并（票数实时叠加）。
 - **ETag**：本地响应用 `"mirror-skipSegments;{prefix4};{updatedAt};{localRevision}"`，支持 `If-None-Match` → `304`；`X-SKIP-CACHE: 1` 时强制 `no-store`。
+- **`/api/capabilities` 与 `/api/status` 由代理自己回应**，`role` 固定为 `mirror`。这两个端点不再透传给上游，否则上游会把自己的 `role: "primary"`、`postgresStats` 等身份信息冒充成你的节点。`/mirror` 也带 `role: "mirror"`。
 - 响应仍带 `X-BSB-Mirror: bsb-vercel-mirror` 与 `X-BSB-Data-Source`（`upstream-*` 或 `local-db`），并把 `Cache-Control` 同步到 `Vercel-CDN-Cache-Control`。
 
 路由只挂载 `/`、`/mirror`、`/mirror/` 与 `/api/*`，不拦截 `/.well-known/`。

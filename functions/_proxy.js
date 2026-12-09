@@ -13,6 +13,7 @@ const MAX_EDGE_CACHE_TTL_SEC = 3600;
 const SERVER_LIST_URL =
 	"https://testingcf.jsdelivr.net/gh/BilibiliSponsorBlock/server_list/data/servers.json";
 const SERVER_LIST_TTL_MS = 5 * 60 * 1000;
+const PROCESS_STARTED_AT = Date.now();
 
 let serverListCache = null;
 
@@ -366,6 +367,62 @@ async function tryLocal(localApi, payload) {
 	}
 }
 
+function mirrorJsonResponse(payload, method, { cacheControl, dataSource } = {}) {
+	return new Response(method === "HEAD" ? null : JSON.stringify(payload), {
+		status: 200,
+		headers: {
+			"Content-Type": "application/json; charset=utf-8",
+			"Cache-Control": cacheControl || "no-store",
+			...corsHeaders(dataSource ? { "X-BSB-Data-Source": dataSource } : {}),
+		},
+	});
+}
+
+// 本代理始终是镜像节点：/api/capabilities 不能被上游的 role=primary 冒充
+export function buildCapabilities({ env, localApi } = {}) {
+	const upstreams = resolveUpstreams(env, "GET", true);
+	const storage = localApi?.describe ? localApi.describe() : null;
+	return {
+		apiVersion: 1,
+		role: "mirror",
+		readOnly: false,
+		writePolicy: "upstream-proxy",
+		dataSource: storage ? "mirror+turso" : "mirror",
+		upstreamConfigured: upstreams.length > 0,
+		localSurvivalWrites: storage ? Boolean(storage.survivalWrites) : false,
+		upstreams: upstreams.map(({ label, origin }) => ({ label, origin })),
+		storage,
+		cidReplacement: {
+			reporting: false,
+			endpoint: "/api/cidReplacement",
+			requiresVIP: true,
+			singlePartOnly: true,
+		},
+		contentLabels: {
+			enabled: true,
+			categoriesEndpoint: "/api/contentLabels/categories",
+			labelEndpoint: "/api/contentLabels",
+			feedEndpoint: "/api/contentLabels/list",
+			voteEndpoint: "/api/contentLabels/vote",
+		},
+	};
+}
+
+export function buildStatus({ env, localApi, url } = {}) {
+	const upstreams = resolveUpstreams(env, "GET", true);
+	const storage = localApi?.describe ? localApi.describe() : null;
+	return {
+		service: "BSB Edge Mirror Proxy",
+		role: "mirror",
+		host: url ? url.hostname : null,
+		uptime: Math.round((Date.now() - PROCESS_STARTED_AT) / 1000),
+		configured: upstreams.length > 0 || Boolean(storage),
+		upstreamConfigured: upstreams.length > 0,
+		upstreams: upstreams.map(({ label, origin }) => ({ label, origin })),
+		storage,
+	};
+}
+
 export async function handleBsbRequest(context) {
 	const { request, env } = context;
 	const url = new URL(request.url);
@@ -457,14 +514,15 @@ export async function handleBsbRequest(context) {
 	}
 
 	if (url.pathname === "/mirror" || url.pathname === "/mirror/") {
-		const upstreams = resolveUpstreams(env, "GET", true);
+		const mirrorUpstreams = resolveUpstreams(env, "GET", true);
 		const info = {
 			service: "BSB Edge Mirror Proxy",
 			host: url.hostname,
 			mode,
-			configured: upstreams.length > 0 || Boolean(localApi),
+			role: "mirror",
+			configured: mirrorUpstreams.length > 0 || Boolean(localApi),
 			storage: localApi && localApi.describe ? localApi.describe() : null,
-			upstreams,
+			upstreams: mirrorUpstreams,
 			hasIndependentVps: Boolean(vpsOrigin),
 			endpoints: {
 				capabilities: "/api/capabilities",
@@ -484,6 +542,25 @@ export async function handleBsbRequest(context) {
 				},
 			},
 		);
+	}
+
+	if (method === "GET" || method === "HEAD") {
+		if (url.pathname === "/api/capabilities") {
+			return mirrorJsonResponse(
+				buildCapabilities({ env, localApi }),
+				method,
+				{
+					cacheControl: "public, max-age=60, s-maxage=60",
+					dataSource: "mirror-capabilities",
+				},
+			);
+		}
+		if (url.pathname === "/api/status") {
+			return mirrorJsonResponse(buildStatus({ env, localApi, url }), method, {
+				cacheControl: "no-store",
+				dataSource: "mirror-status",
+			});
+		}
 	}
 
 	const cacheable = isCacheableRead(method, url.pathname);

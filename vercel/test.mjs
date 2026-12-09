@@ -45,6 +45,25 @@ test("Vercel 入口与共享代理", async (t) => {
 		assert.equal(options.headers.get("access-control-allow-origin"), "*");
 	});
 
+	await t.test("capabilities 与 status 由镜像自己回应，不外泄上游的 primary 身份", async () => {
+		const caps = await request("/api/capabilities");
+		assert.equal(caps.status, 200);
+		const body = await caps.json();
+		assert.equal(body.role, "mirror");
+		assert.equal(body.apiVersion, 1);
+		assert.equal(body.upstreamConfigured, false);
+		assert.equal(caps.headers.get("x-bsb-data-source"), "mirror-capabilities");
+
+		const status = await request("/api/status");
+		const statusBody = await status.json();
+		assert.equal(statusBody.role, "mirror");
+		// 上游的 /api/status 字段不应透传出来
+		assert.equal(statusBody.postgresStats, undefined);
+		assert.equal(statusBody.commit, undefined);
+		const mirror = await (await request("/mirror")).json();
+		assert.equal(mirror.role, "mirror");
+	});
+
 	process.env.BSB_UPSTREAMS = "https://primary.example,https://fallback.example";
 	const calls = [];
 	t.mock.method(globalThis, "fetch", async (url, init) => {
