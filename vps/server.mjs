@@ -976,8 +976,8 @@ export function createMirrorServer(options = {}) {
 			return sendText(res, 400, "Invalid submission payload.");
 		}
 
-		const created = [];
 		const prefix4 = videoPrefix4(videoID);
+		const rows = [];
 		for (const item of rawSegments) {
 			if (!item || !Array.isArray(item.segment) || item.segment.length !== 2) {
 				return sendText(res, 400, "Invalid segment tuple.");
@@ -990,15 +990,14 @@ export function createMirrorServer(options = {}) {
 				!Number.isFinite(startTime) ||
 				!Number.isFinite(endTime) ||
 				startTime < 0 ||
-				endTime < startTime ||
+				endTime <= startTime ||
 				!category
 			) {
 				return sendText(res, 400, "Invalid segment bounds or category.");
 			}
 
-			const uuid = generateSegmentUuid();
-			db.insertLocalSegment({
-				uuid,
+			rows.push({
+				uuid: generateSegmentUuid(),
 				prefix: prefix4,
 				videoID,
 				cid,
@@ -1013,16 +1012,20 @@ export function createMirrorServer(options = {}) {
 				userID: userID ? sha256Hex(userID) : "",
 				timeSubmitted: Date.now(),
 			});
-			created.push({
-				UUID: uuid,
-				category,
-				segment: [startTime, endTime],
-			});
 		}
 
-		return sendJson(res, 200, created, {
-			"X-BSB-Data-Source": "local-survival",
-		});
+		// 全部校验通过后再一次性落库：任何异常都不会留下半截写入
+		const inserted = db.insertLocalSegmentsBatch(rows);
+		return sendJson(
+			res,
+			200,
+			inserted.map((row) => ({
+				UUID: row.uuid,
+				category: row.category,
+				segment: [row.startTime, row.endTime],
+			})),
+			{ "X-BSB-Data-Source": "local-survival" },
+		);
 	}
 
 	async function handleVote(req, res, url, method, bodyBuf, isHead) {

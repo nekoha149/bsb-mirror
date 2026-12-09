@@ -657,6 +657,116 @@ test("VPS server: KV prune failure does not drop a fresh upstream response; bad 
 	}
 });
 
+test("VPS server: 片段接口对异常输入返回 4xx，且不会留下半截写入", async () => {
+	const tmpDir = makeTempDir("bsb-seg-err-");
+	const videoID = "BV1SegmentErrorTest";
+	const mirror = createMirrorServer({
+		host: "127.0.0.1",
+		port: 0,
+		dataDir: tmpDir,
+		upstreamPrimary: "",
+		syncEnabled: false,
+		fetchImpl: async () => {
+			throw new Error("no upstream in this test");
+		},
+	});
+
+	try {
+		const addr = await mirror.start();
+		const baseUrl = `http://127.0.0.1:${addr.port}`;
+		const post = (body) =>
+			fetch(`${baseUrl}/api/skipSegments`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: typeof body === "string" ? body : JSON.stringify(body),
+			});
+
+		// 读接口参数异常
+		let res = await fetch(`${baseUrl}/api/skipSegments`);
+		assert.equal(res.status, 400);
+		assert.equal(await res.text(), "videoID not specified");
+
+		res = await fetch(`${baseUrl}/api/skipSegments/zzzz`);
+		assert.equal(res.status, 400);
+		assert.match(await res.text(), /Hash prefix/);
+
+		res = await fetch(`${baseUrl}/api/skipSegments/`);
+		assert.equal(res.status, 400);
+
+		res = await fetch(`${baseUrl}/api/skipSegments/0000?categories=not-json`);
+		assert.equal(res.status, 400);
+		assert.equal(await res.text(), "Invalid query parameter format.");
+
+		res = await fetch(`${baseUrl}/api/skipSegments/0000?actionTypes=7`);
+		assert.equal(res.status, 400);
+
+		// 非法输入一律 400，不能因为部分字段合法就写库
+		res = await post("{oops");
+		assert.equal(res.status, 400);
+		assert.equal(await res.text(), "Invalid JSON body.");
+
+		for (const payload of [
+			{},
+			{ videoID },
+			{ videoID, segments: [] },
+			{ videoID, segments: [{ segment: [1] }] },
+			{ videoID, segments: [{ segment: [5, 4], category: "sponsor" }] },
+			{ videoID, segments: [{ segment: [5, 5], category: "sponsor" }] },
+			{ videoID, segments: [{ segment: [-1, 5], category: "sponsor" }] },
+			{ videoID, segments: [{ segment: [1, 2] }] },
+		]) {
+			res = await post(payload);
+			assert.equal(res.status, 400, `应拒绝 ${JSON.stringify(payload)}`);
+		}
+
+		// 合法项 + 非法项混排：整批拒绝
+		res = await post({
+			videoID,
+			segments: [
+				{ segment: [1, 2], category: "sponsor" },
+				{ segment: [5, 4], category: "sponsor" },
+			],
+		});
+		assert.equal(res.status, 400);
+		const afterReject = await (
+			await fetch(`${baseUrl}/api/skipSegments?videoID=${videoID}`)
+		).json();
+		assert.deepEqual(afterReject, []);
+
+		// 合法多段提交：全部落库
+		res = await post({
+			videoID,
+			segments: [
+				{ segment: [1, 2], category: "sponsor" },
+				{ segment: [10, 20], category: "intro" },
+			],
+		});
+		assert.equal(res.status, 200);
+		const created = await res.json();
+		assert.equal(created.length, 2);
+		assert.ok(created.every((item) => /^[a-f0-9]{65}$/.test(item.UUID)));
+		const listed = await (
+			await fetch(`${baseUrl}/api/skipSegments?videoID=${videoID}`)
+		).json();
+		assert.equal(listed.length, 2);
+		assert.deepEqual(listed.map((seg) => seg.category).sort(), ["intro", "sponsor"]);
+
+		// HEAD 只回头部
+		res = await fetch(`${baseUrl}/api/skipSegments?videoID=${videoID}`, {
+			method: "HEAD",
+		});
+		assert.equal(res.status, 200);
+		assert.equal(await res.text(), "");
+
+		// 超大请求体
+		res = await post("x".repeat(600 * 1024));
+		assert.equal(res.status, 413);
+	} finally {
+		await mirror.close();
+		removeDir(tmpDir);
+	}
+});
+
 test("DB: KV prune validates limits, honours per-path limits, and breaks updated_at ties deterministically", () => {
 	const tmpDir = makeTempDir();
 	const db = openMirrorDb(path.join(tmpDir, "kv.sqlite"));
@@ -810,6 +920,49 @@ test("VPS server: start() prunes accumulated KV entries in the background after 
 		assert.ok(infos.some((m) => m.includes("pruned 50 cached entries on startup")));
 	} finally {
 		await mirror.close();
+		removeDir(tmpDir);
+	}
+});
+
+test("VPS SQLite: insertLocalSegmentsBatch 任一行失败时整体回滚", () => {
+	const tmpDir = makeTempDir("bsb-batch-");
+	const db = openMirrorDb(path.join(tmpDir, "batch.sqlite"));
+	const videoID = "BV1BatchRollback";
+	const row = (uuid, overrides = {}) => ({
+		uuid,
+		videoID,
+		category: "sponsor",
+		actionType: "skip",
+		startTime: 1,
+		endTime: 2,
+		videoDuration: 10,
+		locked: 0,
+		votes: 0,
+		description: "",
+		userID: "",
+		timeSubmitted: 1_000_000,
+		...overrides,
+	});
+
+	try {
+		assert.throws(() =>
+			db.insertLocalSegmentsBatch([
+				row("a".repeat(65)),
+				row("b".repeat(65), { category: null }),
+			]),
+		);
+		assert.deepEqual(db.getLocalSegmentsByVideo(videoID), []);
+		// 回滚连同 local_revision 一起撤销
+		assert.equal(db.getMeta("local_revision", "0"), "0");
+
+		const inserted = db.insertLocalSegmentsBatch([
+			row("c".repeat(65)),
+			row("d".repeat(65), { category: "intro" }),
+		]);
+		assert.equal(inserted.length, 2);
+		assert.equal(db.getLocalSegmentsByVideo(videoID).length, 2);
+	} finally {
+		db.close();
 		removeDir(tmpDir);
 	}
 });

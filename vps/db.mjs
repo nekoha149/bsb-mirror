@@ -347,6 +347,24 @@ export function openMirrorDb(dbPath) {
 		return { ...seg, prefix, timeSubmitted };
 	}
 
+	function insertLocalSegmentsBatch(segments) {
+		const list = Array.isArray(segments) ? segments.filter(Boolean) : [];
+		if (list.length === 0) return [];
+		sqlite.exec("BEGIN IMMEDIATE");
+		try {
+			const inserted = list.map((seg) => insertLocalSegment(seg));
+			sqlite.exec("COMMIT");
+			return inserted;
+		} catch (err) {
+			try {
+				sqlite.exec("ROLLBACK");
+			} catch {
+				// ignore rollback error
+			}
+			throw err;
+		}
+	}
+
 	function getLocalSegmentsByPrefix(prefix4) {
 		return stmtGetLocalByPrefix.all(prefix4.toLowerCase());
 	}
@@ -583,6 +601,7 @@ export function openMirrorDb(dbPath) {
 		putPrefixSnapshotsBatch,
 		touchPrefixSnapshot,
 		insertLocalSegment,
+		insertLocalSegmentsBatch,
 		getLocalSegmentsByPrefix,
 		getLocalSegmentsByVideo,
 		getLocalSegmentByUuid,

@@ -613,7 +613,7 @@ export function createLocalApi({
 				!Number.isFinite(startTime) ||
 				!Number.isFinite(endTime) ||
 				startTime < 0 ||
-				endTime < startTime ||
+				endTime <= startTime ||
 				!category
 			) {
 				return {
@@ -653,35 +653,33 @@ export function createLocalApi({
 	}
 
 	async function commitLocalSegments({ payload, syncState, syncPayload }) {
-		const created = [];
 		const prefix4 = videoPrefix4(payload.videoID);
-		for (const item of payload.segments) {
-			const uuid = generateSegmentUuid();
-			await db.insertLocalSegment({
-				uuid,
-				prefix: prefix4,
-				videoID: payload.videoID,
-				cid: payload.cid,
-				category: item.category,
-				actionType: item.actionType,
-				startTime: item.startTime,
-				endTime: item.endTime,
-				videoDuration: payload.videoDuration,
-				locked: 0,
-				votes: 0,
-				description: item.description,
-				userID: payload.userID ? sha256Hex(payload.userID) : "",
-				timeSubmitted: now(),
-				syncState,
-				syncPayload,
-			});
-			created.push({
-				UUID: uuid,
-				category: item.category,
-				segment: [item.startTime, item.endTime],
-			});
-		}
-		return created;
+		const timestamp = now();
+		const rows = payload.segments.map((item) => ({
+			uuid: generateSegmentUuid(),
+			prefix: prefix4,
+			videoID: payload.videoID,
+			cid: payload.cid,
+			category: item.category,
+			actionType: item.actionType,
+			startTime: item.startTime,
+			endTime: item.endTime,
+			videoDuration: payload.videoDuration,
+			locked: 0,
+			votes: 0,
+			description: item.description,
+			userID: payload.userID ? sha256Hex(payload.userID) : "",
+			timeSubmitted: timestamp,
+			syncState,
+			syncPayload,
+		}));
+		// 整批写入：数据库异常时回滚，不会只落一半
+		await db.insertLocalSegmentsBatch(rows, timestamp);
+		return rows.map((row) => ({
+			UUID: row.uuid,
+			category: row.category,
+			segment: [row.startTime, row.endTime],
+		}));
 	}
 
 	async function handleSubmit({ request, url, method, body, scopedEnv }) {

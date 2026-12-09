@@ -285,44 +285,70 @@ export function createMirrorDb(driver, options = {}) {
 		return rows;
 	}
 
+	function localSegmentInsertStatement(segment, timestamp) {
+		return {
+			sql: `INSERT INTO local_segments (
+				uuid, prefix, video_id, cid, category, action_type,
+				start_time, end_time, video_duration, locked, votes,
+				description, user_id, time_submitted, hidden,
+				sync_state, synced_at, sync_attempts, sync_error, sync_payload
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(uuid) DO NOTHING`,
+			args: [
+				segment.uuid,
+				segment.prefix,
+				segment.videoID,
+				segment.cid || "",
+				segment.category,
+				segment.actionType || "skip",
+				Number(segment.startTime),
+				Number(segment.endTime),
+				Number(segment.videoDuration || 0),
+				Number(segment.locked || 0),
+				Number(segment.votes || 0),
+				segment.description || "",
+				segment.userID || "",
+				timestamp,
+				0,
+				segment.syncState || "local",
+				Number(segment.syncedAt || 0),
+				0,
+				"",
+				segment.syncPayload || "",
+			],
+		};
+	}
+
+	function bumpLocalRevisionStatement() {
+		return {
+			sql: "INSERT INTO meta (key, value) VALUES ('local_revision', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+		};
+	}
+
 	async function insertLocalSegment(segment) {
 		await ensureSchema();
 		const timestamp = segment.timeSubmitted ?? now();
 		await driver.batchRun([
-			{
-				sql: `INSERT INTO local_segments (
-					uuid, prefix, video_id, cid, category, action_type,
-					start_time, end_time, video_duration, locked, votes,
-					description, user_id, time_submitted, hidden,
-					sync_state, synced_at, sync_attempts, sync_error, sync_payload
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(uuid) DO NOTHING`,
-				args: [
-					segment.uuid,
-					segment.prefix,
-					segment.videoID,
-					segment.cid || "",
-					segment.category,
-					segment.actionType || "skip",
-					Number(segment.startTime),
-					Number(segment.endTime),
-					Number(segment.videoDuration || 0),
-					Number(segment.locked || 0),
-					Number(segment.votes || 0),
-					segment.description || "",
-					segment.userID || "",
-					timestamp,
-					0,
-					segment.syncState || "local",
-					Number(segment.syncedAt || 0),
-					0,
-					"",
-					segment.syncPayload || "",
-				],
-			},
-			{ sql: "INSERT INTO meta (key, value) VALUES ('local_revision', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1" },
+			localSegmentInsertStatement(segment, timestamp),
+			bumpLocalRevisionStatement(),
 		]);
 		return { ...segment, timeSubmitted: timestamp };
+	}
+
+	async function insertLocalSegmentsBatch(segments, timestamp = now()) {
+		const list = Array.isArray(segments) ? segments.filter(Boolean) : [];
+		if (list.length === 0) return [];
+		await ensureSchema();
+		const statements = list.map((segment) =>
+			localSegmentInsertStatement(segment, segment.timeSubmitted ?? timestamp),
+		);
+		statements.push(bumpLocalRevisionStatement());
+		// 一条事务写完：要么全进库，要么一条都不留
+		await driver.transactionRun(statements);
+		return list.map((segment) => ({
+			...segment,
+			timeSubmitted: segment.timeSubmitted ?? timestamp,
+		}));
 	}
 
 	async function markLocalSegmentsSynced(uuids, timestamp = now()) {
@@ -593,6 +619,7 @@ export function createMirrorDb(driver, options = {}) {
 		getLocalSegmentsByVideo,
 		getLocalSegmentsByUuids,
 		insertLocalSegment,
+		insertLocalSegmentsBatch,
 		markLocalSegmentsSynced,
 		recordLocalSegmentsSyncFailure,
 		getPendingLocalSegments,

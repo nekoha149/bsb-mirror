@@ -368,6 +368,80 @@ test("Turso 持久层：本地读、写入兜底与投票", async (t) => {
 		assert.equal(res.status, 400);
 	});
 
+	await t.test("异常输入：参数或请求体非法时返回 400，且不写库", async () => {
+		const noVideo = await local("/api/skipSegments");
+		assert.equal(noVideo.status, 400);
+		assert.equal(await noVideo.text(), "videoID not specified");
+
+		const badCategories = await local(
+			`/api/skipSegments/${SEED_PREFIX}?categories=not-json`,
+		);
+		assert.equal(badCategories.status, 400);
+		assert.equal(await badCategories.text(), "Invalid query parameter format.");
+
+		const badActionTypes = await local(
+			`/api/skipSegments/${SEED_PREFIX}?actionTypes=7`,
+		);
+		assert.equal(badActionTypes.status, 400);
+
+		const badJson = await local("/api/skipSegments", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: "{oops",
+		});
+		assert.equal(badJson.status, 400);
+		assert.equal(await badJson.text(), "Invalid JSON body.");
+
+		const submit = (payload) =>
+			local("/api/skipSegments", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(payload),
+			});
+
+		for (const payload of [
+			{},
+			{ videoID: SEED_VIDEO },
+			{ videoID: SEED_VIDEO, segments: [] },
+			{ videoID: SEED_VIDEO, segments: [{ segment: [1] }] },
+			{
+				videoID: SEED_VIDEO,
+				segments: [{ segment: [9, 8], category: "intro" }],
+			},
+			{
+				videoID: SEED_VIDEO,
+				segments: [{ segment: [9, 9], category: "intro" }],
+			},
+			{
+				videoID: SEED_VIDEO,
+				segments: [{ segment: [-1, 8], category: "intro" }],
+			},
+			{ videoID: SEED_VIDEO, segments: [{ segment: [1, 2] }] },
+		]) {
+			const res = await submit(payload);
+			assert.equal(res.status, 400, `应拒绝 ${JSON.stringify(payload)}`);
+		}
+
+		// 合法项 + 非法项混排：整批拒绝，合法的那个也不能落库
+		const before = await db.getLocalSegmentsByVideo(SEED_VIDEO);
+		const mixed = await submit({
+			videoID: SEED_VIDEO,
+			segments: [
+				{ segment: [5, 6], category: "intro" },
+				{ segment: [9, 8], category: "intro" },
+			],
+		});
+		assert.equal(mixed.status, 400);
+		const after = await db.getLocalSegmentsByVideo(SEED_VIDEO);
+		assert.equal(after.length, before.length);
+
+		const head = await local(`/api/skipSegments?videoID=${SEED_VIDEO}`, {
+			method: "HEAD",
+		});
+		assert.equal(head.status, 200);
+		assert.equal(await head.text(), "");
+	});
+
 	await t.test("本地-first 模式：快照过期时交给上游", async () => {
 		let clock = 1_000_000;
 		const stack = createLocalStack({}, () => clock);
@@ -410,6 +484,45 @@ test("Turso 持久层：本地读、写入兜底与投票", async (t) => {
 			body: JSON.stringify({ videoID: SEED_VIDEO }),
 		});
 		assert.equal(badPayload.status, 400);
+	});
+
+	await t.test("批量写入中途失败会整体回滚", async () => {
+		const stack = createLocalStack();
+		const videoID = "BV1BatchRollback";
+		const row = (uuid, overrides = {}) => ({
+			uuid,
+			prefix: videoPrefix4(videoID),
+			videoID,
+			cid: "",
+			category: "sponsor",
+			actionType: "skip",
+			startTime: 1,
+			endTime: 2,
+			videoDuration: 10,
+			locked: 0,
+			votes: 0,
+			description: "",
+			userID: "",
+			timeSubmitted: 1_000_000,
+			syncState: "local",
+			syncPayload: "",
+			...overrides,
+		});
+
+		await assert.rejects(() =>
+			stack.db.insertLocalSegmentsBatch([
+				row("a".repeat(65)),
+				row("b".repeat(65), { category: null }),
+			]),
+		);
+		assert.deepEqual(await stack.db.getLocalSegmentsByVideo(videoID), []);
+
+		const inserted = await stack.db.insertLocalSegmentsBatch([
+			row("c".repeat(65)),
+			row("d".repeat(65), { category: "intro" }),
+		]);
+		assert.equal(inserted.length, 2);
+		assert.equal((await stack.db.getLocalSegmentsByVideo(videoID)).length, 2);
 	});
 
 	await t.test("投票会写库并影响返回值", async () => {
