@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { handleBsbRequest } from "../functions/_proxy.js";
 import handler from "./api/index.mjs";
+import { createMirrorDb, videoPrefix4 } from "./lib/db.mjs";
+import { createLocalApi, createLocalApiFromEnv } from "./lib/local-api.mjs";
+import {
+	createTursoDriver,
+	encodeArg,
+	normalizeTursoUrl,
+} from "./lib/turso.mjs";
+import { createSqliteDriver } from "./test/sqlite-driver.mjs";
 
 test("Vercel 入口与共享代理", async (t) => {
 	const keys = Object.keys(process.env).filter((key) => key.startsWith("BSB_"));
@@ -87,4 +96,317 @@ test("部署路由仅涵盖代理端点", async () => {
 		"/", "/mirror", "/mirror/", "/api/:path*",
 	]);
 	assert.ok(config.rewrites.every(({ destination }) => destination === "/api/index"));
+});
+
+function pipelineResponse(rows, cols) {
+	return new Response(
+		JSON.stringify({
+			results: [
+				{
+					type: "ok",
+					response: {
+						type: "execute",
+						result: {
+							cols: cols.map((name) => ({ name, decltype: "TEXT" })),
+							rows,
+							affected_row_count: 0,
+							last_insert_rowid: null,
+						},
+					},
+				},
+				{ type: "ok", response: { type: "close" } },
+			],
+		}),
+		{ status: 200, headers: { "content-type": "application/json" } },
+	);
+}
+
+test("Turso SQL-over-HTTP 驱动", async (t) => {
+	assert.equal(normalizeTursoUrl("libsql://demo.turso.io"), "https://demo.turso.io");
+	assert.equal(normalizeTursoUrl("turso://demo.turso.io/"), "https://demo.turso.io");
+	assert.deepEqual(encodeArg(new Uint8Array([104, 105])), {
+		type: "blob",
+		base64: "aGk=",
+	});
+	assert.deepEqual(encodeArg(2.5), { type: "float", value: 2.5 });
+
+	const calls = [];
+	const fetchImpl = async (url, init) => {
+		calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+		return pipelineResponse(
+			[
+				[
+					{ type: "text", value: "x" },
+					{ type: "blob", base64: Buffer.from("hi").toString("base64") },
+					{ type: "null" },
+				],
+			],
+			["a", "b", "c"],
+		);
+	};
+
+	const driver = createTursoDriver({
+		url: "libsql://demo.turso.io",
+		authToken: "token",
+		fetchImpl,
+	});
+
+	await t.test("请求格式、鉴权与取值解码", async () => {
+		const rows = await driver.all("SELECT * FROM demo WHERE a = ?", [1]);
+		assert.equal(calls[0].url, "https://demo.turso.io/v2/pipeline");
+		assert.equal(calls[0].headers.authorization, "Bearer token");
+		assert.deepEqual(calls[0].body.requests[0].stmt.args, [
+			{ type: "integer", value: "1" },
+		]);
+		assert.equal(calls[0].body.requests.at(-1).type, "close");
+		assert.equal(rows[0].a, "x");
+		assert.equal(new TextDecoder().decode(rows[0].b), "hi");
+		assert.equal(rows[0].c, null);
+	});
+
+	await t.test("SQL 错误会被抛出", async () => {
+		const failing = createTursoDriver({
+			url: "libsql://demo.turso.io",
+			authToken: "token",
+			fetchImpl: async () =>
+				new Response(
+					JSON.stringify({
+						results: [{ type: "error", error: { message: "no such table" } }],
+					}),
+					{ status: 200 },
+				),
+		});
+		await assert.rejects(() => failing.all("SELECT 1"), /no such table/);
+	});
+});
+
+function createLocalStack(env = {}, now = () => 1_000_000) {
+	const driver = createSqliteDriver();
+	const db = createMirrorDb(driver, { now });
+	const localApi = createLocalApi({
+		db,
+		env: { BSB_DB_MODE: "local-first", ...env },
+		now,
+	});
+	return { driver, db, localApi };
+}
+
+const SEED_VIDEO = "BV1xx411c7mu";
+const SEED_PREFIX = videoPrefix4(SEED_VIDEO);
+
+function seedSnapshot(db, videoID = SEED_VIDEO) {
+	return db.putPrefixSnapshot("skipSegments", videoPrefix4(videoID), [
+		{
+			videoID,
+			segments: [
+				{
+					cid: "100",
+					category: "sponsor",
+					actionType: "skip",
+					segment: [1, 2],
+					UUID: "seed-0001",
+					votes: 0,
+				},
+			],
+		},
+	]);
+}
+
+test("Turso 持久层：本地读、写入兜底与投票", async (t) => {
+	const { db, localApi } = createLocalStack();
+	await seedSnapshot(db);
+
+	const local = (path, init) =>
+		handleBsbRequest({
+			request: new Request(`https://mirror.example${path}`, init),
+			env: {},
+			localApi,
+		});
+
+	await t.test("无上游时按 prefix 提供本地快照与 ETag", async () => {
+		const res = await local(`/api/skipSegments/${SEED_PREFIX}`);
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("x-bsb-data-source"), "local-db");
+		assert.match(res.headers.get("cache-control"), /s-maxage=60/);
+		const etag = res.headers.get("etag");
+		assert.match(etag, /"mirror-skipSegments;/);
+		const body = await res.json();
+		assert.equal(body.length, 1);
+		assert.equal(body[0].videoID, SEED_VIDEO);
+		assert.equal(body[0].segments.length, 1);
+
+		const revalidated = await local(`/api/skipSegments/${SEED_PREFIX}`, {
+			headers: { "If-None-Match": etag },
+		});
+		assert.equal(revalidated.status, 304);
+
+		const skipped = await local(`/api/skipSegments/${SEED_PREFIX}`, {
+			headers: { "X-SKIP-CACHE": "1" },
+		});
+		assert.equal(skipped.status, 200);
+		assert.equal(skipped.headers.get("cache-control"), "no-store");
+	});
+
+	await t.test("按 videoID 与 category 过滤", async () => {
+		const hit = await local(
+			`/api/skipSegments?videoID=${SEED_VIDEO}&categories=${encodeURIComponent('["sponsor"]')}`,
+		);
+		assert.equal(hit.status, 200);
+		const segments = await hit.json();
+		assert.equal(segments.length, 1);
+		assert.equal(segments[0].UUID, "seed-0001");
+
+		const miss = await local(
+			`/api/skipSegments?videoID=${SEED_VIDEO}&categories=${encodeURIComponent('["intro"]')}`,
+		);
+		assert.deepEqual(await miss.json(), []);
+		assert.equal(miss.headers.get("cache-control"), "no-store");
+	});
+
+	await t.test("非法 prefix 返回 400", async () => {
+		const res = await local("/api/skipSegments/zzzz");
+		assert.equal(res.status, 400);
+	});
+
+	await t.test("本地-first 模式：快照过期时交给上游", async () => {
+		let clock = 1_000_000;
+		const stack = createLocalStack({}, () => clock);
+		await seedSnapshot(stack.db);
+		clock += 3_600_000;
+		const res = await handleBsbRequest({
+			request: new Request(`https://mirror.example/api/skipSegments/${SEED_PREFIX}`),
+			env: {},
+			localApi: stack.localApi,
+		});
+		// 没有可用的上游，过期快照仍然作为兜底返回，但标记为本地数据源
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("x-bsb-data-source"), "local-db");
+	});
+
+	await t.test("提交在本地落库，随后可被读出", async () => {
+		const res = await local("/api/skipSegments", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				videoID: SEED_VIDEO,
+				segments: [
+					{ segment: [5, 6], category: "intro", actionType: "skip" },
+				],
+			}),
+		});
+		assert.equal(res.status, 200);
+		const created = await res.json();
+		assert.equal(created.length, 1);
+		assert.match(created[0].UUID, /^[a-f0-9]{65}$/);
+
+		const readBack = await local(`/api/skipSegments?videoID=${SEED_VIDEO}`);
+		const segments = await readBack.json();
+		assert.equal(segments.length, 2);
+		assert.ok(segments.some((seg) => seg.category === "intro"));
+
+		const badPayload = await local("/api/skipSegments", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ videoID: SEED_VIDEO }),
+		});
+		assert.equal(badPayload.status, 400);
+	});
+
+	await t.test("投票会写库并影响返回值", async () => {
+		const vote = await local("/api/voteOnSponsorTime", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ UUID: "seed-0001", type: 1 }),
+		});
+		assert.equal(vote.status, 200);
+		assert.equal(await vote.text(), "OK");
+
+		const readBack = await local(`/api/skipSegments?videoID=${SEED_VIDEO}`);
+		const segments = await readBack.json();
+		const seeded = segments.find((seg) => seg.UUID === "seed-0001");
+		assert.equal(seeded.votes, 1);
+
+		const invalid = await local("/api/voteOnSponsorTime", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ UUID: "seed-0001", type: 7 }),
+		});
+		assert.equal(invalid.status, 400);
+	});
+
+	await t.test("关闭 SURVIVAL_WRITES 后写请求只读", async () => {
+		const stack = createLocalStack({ BSB_SURVIVAL_WRITES: "false" });
+		const res = await handleBsbRequest({
+			request: new Request("https://mirror.example/api/voteOnSponsorTime", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ UUID: "seed-0001", type: 1 }),
+			}),
+			env: {},
+			localApi: stack.localApi,
+		});
+		assert.equal(res.status, 503);
+		assert.equal((await res.json()).error, "mirror_read_only_offline");
+	});
+});
+
+test("上游挂掉时回落到 Turso，并缓存成功回源", async (t) => {
+	const { db, localApi } = createLocalStack({ BSB_DB_MODE: "fallback" });
+	const calls = [];
+
+	t.mock.method(globalThis, "fetch", async (url, init) => {
+		calls.push({ url, method: init?.method });
+		return new Response("unavailable", { status: 503 });
+	});
+
+	await t.test("全上游失败后返回本地快照", async () => {
+		assert.equal(await db.getPrefixSnapshot("skipSegments", SEED_PREFIX), null);
+		await seedSnapshot(db);
+		const res = await handleBsbRequest({
+			request: new Request(`https://mirror.example/api/skipSegments/${SEED_PREFIX}`),
+			env: { BSB_UPSTREAMS: "https://dead.example" },
+			localApi,
+		});
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("x-bsb-data-source"), "local-db");
+		assert.ok(calls.some((call) => call.url.startsWith("https://dead.example")));
+	});
+
+	await t.test("回源成功时把快照写入数据库", async () => {
+		const videoID = "BV1yy411c7mv";
+		const prefix4 = videoPrefix4(videoID);
+		t.mock.method(globalThis, "fetch", async () =>
+			new Response(JSON.stringify([{ videoID, segments: [] }]), {
+				status: 200,
+				headers: { "content-type": "application/json", ETag: 'W/"abc"' },
+			}),
+		);
+		const pending = [];
+		const res = await handleBsbRequest({
+			request: new Request(`https://mirror.example/api/skipSegments/${prefix4}`),
+			env: { BSB_UPSTREAMS: "https://alive.example" },
+			localApi,
+			waitUntil: (promise) => pending.push(promise),
+		});
+		assert.equal(res.status, 200);
+		await Promise.all(pending);
+		const stored = await db.getPrefixSnapshot("skipSegments", prefix4);
+		assert.ok(stored);
+		assert.equal(stored.etag, '"abc"');
+		assert.equal(stored.items.length, 1);
+	});
+});
+
+test("数据库未配置时保持纯代理行为", async () => {
+	assert.equal(createLocalApiFromEnv({}), null);
+	assert.equal(
+		createLocalApiFromEnv({ TURSO_DATABASE_URL: "libsql://x", BSB_DB_MODE: "off" }),
+		null,
+	);
+	const configured = createLocalApiFromEnv(
+		{ TURSO_DATABASE_URL: "libsql://demo.turso.io", BSB_DB_MODE: "fallback" },
+		{ driver: createSqliteDriver() },
+	);
+	assert.ok(configured);
+	assert.equal(configured.mode, "fallback");
 });

@@ -1,6 +1,6 @@
 # SponsorBlock 相容 API 鏡像與獨立節點
 
-开源、零预设第三方上游的 B 站视频分段跳过 API 镜像与独立节点方案，包含 **Tencent EdgeOne 边缘代理**、**Vercel 代理**与**独立 VPS 持久层**（示范站：`bsb.nkbe.top`）。
+开源、零预设第三方上游的 B 站视频分段跳过 API 镜像与独立节点方案，包含 **Tencent EdgeOne 边缘代理**、**Vercel 代理（可选 Turso 持久层）**与**独立 VPS 持久层**（示范站：`bsb.nkbe.top`）。
 
 本倉庫不內建任何第三方上游位址，未設定時不會主動連線外部站點。所有上游均由部署者透過環境變數或設定檔自行指定；留空時，VPS 端會直接以純本地模式運行。
 
@@ -26,7 +26,7 @@
 2. **EdgeOne 邊緣代理（`functions/`）**
    部署在 Tencent EdgeOne Makers，負責邊緣快取（Cache API 顯式寫入，預設 20 分鐘、`stale-if-error=86400`）與多上游故障切換。未填任何上游環境變數時，`/api/*` 會直接回傳 `503 upstream_not_configured`。
 3. **Vercel 代理（`vercel/`）**
-   使用 Vercel Node.js Function，复用 `functions/_proxy.js` 的代理与上游逻辑，并将缓存策略提供给 Vercel CDN。部署设置与平台限制见 [`vercel/README.md`](vercel/README.md)。
+   使用 Vercel Node.js Function，复用 `functions/_proxy.js` 的代理与上游逻辑，并将缓存策略提供给 Vercel CDN。可选择性接入 **Turso（libSQL）** 作为持久层：缓存回源快照、上游全挂时接管读请求、写入与投票直接落库；不配置数据库时保持纯代理行为。零 npm 依赖（Turso 走 SQL-over-HTTP）。部署设置、环境变量与平台限制见 [`vercel/README.md`](vercel/README.md)。
 
 ```text
 Client / BiliFlashDrop
@@ -40,6 +40,13 @@ Client / BiliFlashDrop
   │             ├─ CSV / ZIP 離線灌庫與本地寫入／投票
   │             └─ 上游未設定或斷線時自動切回本地模式
   └──▶ [可選] BSB_FALLBACK_ORIGIN
+
+[可選] Vercel Proxy (vercel/, Node.js Function)
+  ├─ Vercel CDN 快取 + 多上游故障切換
+  ├─ 上游 5xx / 全部逾時 ──▶ Turso (libSQL) 持久層
+  │             ├─ prefix_snapshots：回源快照 gzip 快取
+  │             └─ local_segments / local_votes：本地寫入與投票
+  └─ 未設定 TURSO_DATABASE_URL 時即為純代理
 ```
 
 ---
