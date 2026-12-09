@@ -43,6 +43,34 @@
 | `BSB_DB_TIMEOUT_MS` | `8000` | 数据库请求超时 |
 | `BSB_SURVIVAL_WRITES` | `true` | 上游不可用时是否允许本地提交与投票 |
 
+## 环境变量怎么进线上
+
+`.env.local` **不会**随部署生效：Vercel 只注入 Project Environment Variables，而本项目是纯 Function（没有任何 dotenv 载入器，只读 `process.env`），且 `.env.local` 本就在 `.gitignore` 里。
+
+本地开发（`vercel dev` 或本地跑脚本）用 `.env.local`：
+
+```bash
+cp vercel/.env.example vercel/.env.local   # 再填入真实值
+```
+
+推到线上用脚本（用 `printf` 写入，不会带上 `echo` 的尾随换行）：
+
+```bash
+vercel/scripts/env-push.sh production --dry-run   # 先看会写哪些键
+vercel/scripts/env-push.sh production             # 真写入
+vercel/scripts/env-push.sh preview                # 预览环境同理
+vercel --prod                                     # 写入后必须重新部署
+```
+
+也可以单个手动加：
+
+```bash
+printf 'libsql://...' | vercel env add TURSO_DATABASE_URL production
+printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
+```
+
+一次性部署（不写入项目环境变量，只给这次部署）：`vercel -e BSB_PRIMARY_ORIGIN=https://x.example`。
+
 ## 行为
 
 - **`fallback`（默认）**：先走上游；全部上游 5xx / 超时后，用数据库里的 prefix 快照回应。上游返回 5xx 时不再把错误透传给客户端。

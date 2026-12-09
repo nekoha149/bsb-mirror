@@ -2,3 +2,6 @@
 node_modules/
 .env
 .env.*
+
+# 保留模板，方便新环境复制
+!.env.example
