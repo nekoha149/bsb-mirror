@@ -4,7 +4,11 @@ import { test } from "node:test";
 import { handleBsbRequest } from "../functions/_proxy.js";
 import handler from "./api/index.mjs";
 import { createMirrorDb, videoPrefix4 } from "./lib/db.mjs";
-import { createLocalApi, createLocalApiFromEnv } from "./lib/local-api.mjs";
+import {
+	createLocalApi,
+	createLocalApiFromEnv,
+	resolveTursoConfig,
+} from "./lib/local-api.mjs";
 import {
 	createTursoDriver,
 	encodeArg,
@@ -409,6 +413,28 @@ test("数据库未配置时保持纯代理行为", async () => {
 	);
 	assert.ok(configured);
 	assert.equal(configured.mode, "fallback");
+});
+
+test("Turso 变量名兼容 Vercel Marketplace 的前缀注入", async () => {
+	assert.deepEqual(resolveTursoConfig({}), { url: "", authToken: "" });
+	assert.deepEqual(
+		resolveTursoConfig({
+			TURSO_DATABASE_URL: " libsql://a ",
+			TURSO_AUTH_TOKEN: "tok",
+		}),
+		{ url: "libsql://a", authToken: "tok" },
+	);
+	assert.deepEqual(
+		resolveTursoConfig({
+			BSB_TURSO_DATABASE_URL: "libsql://b",
+			BSB_TURSO_AUTH_TOKEN: "tok2",
+		}),
+		{ url: "libsql://b", authToken: "tok2" },
+	);
+	assert.deepEqual(
+		resolveTursoConfig({ ANY_PREFIX_TURSO_DATABASE_URL: "libsql://c" }),
+		{ url: "libsql://c", authToken: "" },
+	);
 });
 
 test("冒烟脚本本身可跑通（内存库）", async () => {

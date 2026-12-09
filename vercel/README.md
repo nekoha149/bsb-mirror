@@ -35,6 +35,8 @@
 | --- | --- | --- |
 | `TURSO_DATABASE_URL` | `""` | `libsql://xxx.turso.io`（也接受 `https://`）；留空即纯代理 |
 | `TURSO_AUTH_TOKEN` | `""` | `turso db tokens create <db>` 生成的 DB token |
+
+变量名是包容的：`TURSO_DB_URL` / `LIBSQL_URL` / `TURSO_DB_AUTH_TOKEN` 等别名同样可用，并且会退一步匹配任何以 `_TURSO_DATABASE_URL` / `_TURSO_AUTH_TOKEN` 结尾的键——这样 Vercel Marketplace 按连接名加前缀注入时（例如 `BSB_TURSO_DATABASE_URL`）无需改名。
 | `BSB_DB_MODE` | `fallback` | `off` 关闭持久层 / `fallback` 上游优先、失败才用库 / `local-first` 有效快照优先 |
 | `BSB_DB_MAX_AGE_SEC` | `300` | `local-first` 下快照可直接命中的有效期 |
 | `BSB_DB_CACHE_UPSTREAM` | `true` | 回源成功后是否把 prefix 快照写入数据库 |

@@ -520,16 +520,51 @@ export function createLocalApi({ db, env = {}, now = () => Date.now() }) {
 	};
 }
 
+const TURSO_URL_KEYS = [
+	"TURSO_DATABASE_URL",
+	"BSB_TURSO_DATABASE_URL",
+	"TURSO_DB_URL",
+	"LIBSQL_URL",
+];
+const TURSO_TOKEN_KEYS = [
+	"TURSO_AUTH_TOKEN",
+	"BSB_TURSO_AUTH_TOKEN",
+	"TURSO_DB_AUTH_TOKEN",
+	"TURSO_DATABASE_AUTH_TOKEN",
+	"LIBSQL_AUTH_TOKEN",
+];
+
+function pickEnv(env, exactKeys, suffix) {
+	for (const key of exactKeys) {
+		const value = env[key];
+		if (typeof value === "string" && value.trim()) return value.trim();
+	}
+	// Vercel Marketplace 可能按连接名加前缀注入（如 BSB_TURSO_DATABASE_URL），做一次后缀匹配
+	for (const key of Object.keys(env)) {
+		if (!key.endsWith(suffix)) continue;
+		const value = env[key];
+		if (typeof value === "string" && value.trim()) return value.trim();
+	}
+	return "";
+}
+
+export function resolveTursoConfig(env = {}) {
+	return {
+		url: pickEnv(env, TURSO_URL_KEYS, "_TURSO_DATABASE_URL"),
+		authToken: pickEnv(env, TURSO_TOKEN_KEYS, "_TURSO_AUTH_TOKEN"),
+	};
+}
+
 export function createLocalApiFromEnv(env = {}, deps = {}) {
 	const mode = String(env.BSB_DB_MODE || "fallback").toLowerCase();
 	if (mode === "off") return null;
-	const url = env.TURSO_DATABASE_URL || env.BSB_TURSO_DATABASE_URL || "";
-	if (!String(url).trim()) return null;
+	const { url, authToken } = resolveTursoConfig(env);
+	if (!url) return null;
 	const driver =
 		deps.driver ||
 		createTursoDriver({
 			url,
-			authToken: env.TURSO_AUTH_TOKEN || env.BSB_TURSO_AUTH_TOKEN || "",
+			authToken,
 			fetchImpl: deps.fetchImpl || globalThis.fetch,
 			timeoutMs: Number(env.BSB_DB_TIMEOUT_MS) > 0 ? Number(env.BSB_DB_TIMEOUT_MS) : undefined,
 		});
