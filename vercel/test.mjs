@@ -410,3 +410,18 @@ test("数据库未配置时保持纯代理行为", async () => {
 	assert.ok(configured);
 	assert.equal(configured.mode, "fallback");
 });
+
+test("冒烟脚本本身可跑通（内存库）", async () => {
+	const { runSmoke } = await import("./scripts/smoke.mjs");
+	const db = createMirrorDb(createSqliteDriver());
+	const result = await runSmoke(db);
+	assert.deepEqual(result.checks, [
+		"schema",
+		"snapshot",
+		"batch-read",
+		"transaction",
+		"stats",
+		"cleanup",
+	]);
+	assert.equal(await db.getPrefixSnapshot("skipSegments", result.prefix), null);
+});

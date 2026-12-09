@@ -80,6 +80,17 @@ TURSO_DATABASE_URL="libsql://xxx.turso.io" TURSO_AUTH_TOKEN="..." \
 
 也可以不导入：让流量自然回源，命中过的 prefix 会被逐步缓存进数据库。
 
+## 上线前冒烟
+
+真实 Turso 上跑一遍（验证 schema 初始化、快照读写、`BEGIN`/`COMMIT` 事务投票），结束时会清掉自己写的行：
+
+```bash
+TURSO_DATABASE_URL="libsql://xxx.turso.io" TURSO_AUTH_TOKEN="..." \
+  node vercel/scripts/smoke.mjs
+```
+
+输出 `ok: true` 与各阶段 `checks` 才算就绪。
+
 ## 限制
 
 - 无持久磁盘：`node:sqlite`、embedded replica 都不可用，只能走 Turso 远程 HTTP。
