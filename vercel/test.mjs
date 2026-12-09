@@ -158,12 +158,44 @@ test("共享代理（EdgeOne 路径）仍然转发上游", async (t) => {
 	});
 });
 
-test("部署路由仅涵盖代理端点", async () => {
+test("部署路由只把非 .well-known 的请求交给函数", async () => {
 	const config = JSON.parse(await readFile(new URL("./vercel.json", import.meta.url)));
-	assert.deepEqual(config.rewrites.map(({ source }) => source), [
-		"/", "/mirror", "/mirror/", "/api/:path*",
-	]);
+	const sources = config.rewrites.map(({ source }) => source);
+	assert.equal(sources.length, 2);
+	assert.equal(sources[1], "/api/:path*");
 	assert.ok(config.rewrites.every(({ destination }) => destination === "/api/index"));
+	// 兜底规则必须同时覆盖 / 与 /mirror，并排除 api/ 与 .well-known/
+	const rootPattern = new RegExp(`^${sources[0]}$`);
+	for (const path of ["/", "/mirror", "/mirror/", "/anything"]) {
+		assert.ok(rootPattern.test(path), `${path} 未被兜底规则覆盖`);
+	}
+	for (const path of ["/api/status", "/.well-known/acme-challenge/x"]) {
+		assert.ok(!rootPattern.test(path), `${path} 不应命中兜底规则`);
+	}
+});
+
+test("节点模式下 / 返回状态对象，而不是跳去上游", async () => {
+	const { db, localApi } = createLocalStack();
+	const call = (path, env = { BSB_PRIMARY_ORIGIN: "https://bsb.prts.cc" }) =>
+		handleBsbRequest({
+			request: new Request(`https://mirror.example${path}`),
+			env,
+			localApi,
+		});
+
+	const res = await call("/");
+	assert.equal(res.status, 200);
+	assert.notEqual(res.headers.get("location"), "https://bsb.prts.cc/");
+	const body = await res.json();
+	assert.equal(body.role, "mirror");
+	assert.equal(body.db, 47);
+	assert.equal(body.upstreamPrimary, "https://bsb.prts.cc");
+
+	const redirected = await call("/", { BSB_ROOT_REDIRECT: "https://example.org/" });
+	assert.equal(redirected.status, 302);
+	assert.equal(redirected.headers.get("location"), "https://example.org/");
+
+	await db.putPrefixSnapshot("skipSegments", "abcd", []);
 });
 
 function pipelineResponse(rows, cols) {

@@ -595,8 +595,10 @@ export async function handleBsbRequest(context) {
 	const vpsOrigin = getEnv(env, "BSB_VPS_ORIGIN", "");
 	const mode = getRawEnv(env, "BSB_MIRROR_MODE", "primary-first").toLowerCase();
 
-	if (url.pathname === "/" || url.pathname === "/") {
-		const redirectTarget = rootRedirect || (primary ? `${primary}/` : "");
+	if (url.pathname === "/" || url.pathname === "") {
+		// 节点模式不把首页甩给上游（那是代理行为），只有显式设置时才跳转
+		const redirectTarget =
+			rootRedirect || (!localApi && primary ? `${primary}/` : "");
 		if (redirectTarget) {
 			return Response.redirect(redirectTarget, 302);
 		}

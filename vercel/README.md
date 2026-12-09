@@ -6,7 +6,7 @@
 
 ## 部署
 
-1. 在 Vercel 导入本仓库，将 **Root Directory** 设为 `vercel`，**Framework Preset** 设为 `Other`。
+1. 在 Vercel 导入本仓库，将 **Root Directory** 设为 `vercel`，**Framework Preset** 设为 `Other`（没有静态产物，全部请求都进函数）。
 2. 开启 **Include source files outside of the Root Directory in the Build Step**，让入口可以导入 `functions/_proxy.js`。
 3. 使用 `vercel.json` 的配置，**不需要安装依赖或执行构建**（Turso 走 `fetch` 直连 SQL-over-HTTP，没有 npm 依赖）。
 4. 在 **Settings → Environment Variables** 设置 `TURSO_DATABASE_URL`、`TURSO_AUTH_TOKEN`（必需），以及至少一个上游作为数据来源（`BSB_PRIMARY_ORIGIN` 或 `BSB_UPSTREAMS`）。
@@ -95,7 +95,7 @@ printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
 - 上游的 `role: "primary"`、`postgresStats`、`commit` 等身份信息一律不外露。
 - 响应仍带 `X-BSB-Mirror: bsb-vercel-mirror` 与 `X-BSB-Data-Source`（`upstream-*` 或 `local-db`），并把 `Cache-Control` 同步到 `Vercel-CDN-Cache-Control`。
 
-路由只挂载 `/`、`/mirror`、`/mirror/` 与 `/api/*`，不拦截 `/.well-known/`。
+路由用一条兜底规则 `/((?!api/|\.well-known/).*)` 加一条 `/api/:path*`，都指向 `api/index`；`/.well-known/` 不拦截。`/` 在节点模式下直接返回状态对象，不会把首页 302 甩给上游（只有设置 `BSB_ROOT_REDIRECT` 才跳转）。
 
 ## 数据模型
 
