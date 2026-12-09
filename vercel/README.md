@@ -1,6 +1,6 @@
 # Vercel 镜像节点（Turso 持久层）
 
-这不是代理。`/api/*` 的每一个响应都由本节点自己产生，数据来自 **Turso（libSQL）**；上游只作为**数据来源**（按需回一个 prefix 写进库），不会把上游响应原样回给客户端。未实现的端点直接 `501 endpoint_not_implemented`，绝不透传。
+这不是代理。`/api/*` 的每一个响应都由本节点自己产生，数据来自 **Turso（libSQL）**；上游只作为**数据来源**（按需回一个 prefix 写进库）和**写入同步目标**（本地先落库，再中继给上游），不会把上游响应原样回给客户端。未实现的端点直接 `501 endpoint_not_implemented`，绝不透传。
 
 不配置 `TURSO_DATABASE_URL` 时，数据端点返回 `503 storage_not_configured`——宁可明确报错，也不悄悄退化成透传代理。
 
@@ -38,8 +38,13 @@
 | `BSB_DB_MODE` | `fallback` | `off` 关闭持久层（数据端点将返回 503）；其余取值行为一致 |
 | `BSB_DB_MAX_AGE_SEC` | `300` | 快照超过这个时间才回源刷新 |
 | `BSB_DB_TIMEOUT_MS` | `8000` | 数据库请求超时 |
-| `BSB_SURVIVAL_WRITES` | `true` | 上游不可用时是否允许本地提交与投票落库 |
+| `BSB_SURVIVAL_WRITES` | `true` | `local-first` 下仅控制“完全没配上游时是否允许写入”（`false` → `503`）；`relay-first` 下则是上游不可用时是否允许落库 |
 | `BSB_RELAY_PATHS` | `""` | 逗号分隔的端点前缀；只有列在这里的端点才允许中继上游（默认全部拒绝） |
+| `BSB_WRITE_MODE` | `local-first` | `local-first`（先落库再同步上游）或 `relay-first`（旧行为：先中继，挂了才落库） |
+| `BSB_WRITE_RELAY_TIMEOUT_MS` | `3000` | 写完库后同步上游的单次超时；不影响已落库的写入 |
+| `BSB_WRITE_SYNC_INTERVAL_SEC` | `30` | 补同步扫描间隔（秒）；`0` 表示每个请求都尝试 |
+| `BSB_WRITE_SYNC_BATCH` | `5` | 每次补同步最多处理多少条 `pending` 分段 / 投票（上限 20） |
+| `BSB_WRITE_SYNC_MAX_ATTEMPTS` | `10` | 单条写入最多重试次数，超过后不再自动重放 |
 
 变量名是包容的：`TURSO_DB_URL` / `LIBSQL_URL` / `TURSO_DB_AUTH_TOKEN` 等别名同样可用，并且会退一步匹配任何以 `_TURSO_DATABASE_URL` / `_TURSO_AUTH_TOKEN` 结尾的键——这样 Vercel Marketplace 按连接名加前缀注入时（例如 `BSB_TURSO_DATABASE_URL`）无需改名。
 
@@ -81,15 +86,21 @@ printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
 | `/api/skipSegments`、`/api/skipSegments/:hashPrefix` | 读本地库；快照过期才回源一个 prefix 写库 |
 | `/api/segmentInfo` | 读本地 `local_segments` |
 | `/api/update` | 回源一次版本信息存进 `kv_cache`（TTL 6h），之后由本地回应；`X-SKIP-CACHE: 1` 强制刷新 |
-| `POST /api/skipSegments` | 先中继给权威上游；上游挂了才落本地库（`BSB_SURVIVAL_WRITES`） |
-| `/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime` | 同上，中继优先、本地兜底 |
+| `POST /api/skipSegments` | **先落本地库**再同步上游；同步失败留在 `pending` 队列，之后由请求触发的补同步重放 |
+| `/api/voteOnSponsorTime` | 同上：票数当场在本地生效，然后中继给权威上游 |
+| `/api/viewedVideoSponsorTime` | 仍以中继为主（无本地表可写） |
 | 其他 `/api/*` | `501 endpoint_not_implemented`，除非在 `BSB_RELAY_PATHS` 里显式声明 |
 
 ## 行为
 
 - **读**：只从 Turso 出数据，`ETag` 为 `"mirror-skipSegments;{prefix4};{updatedAt};{localRevision}"`，支持 `If-None-Match` → `304`；`X-SKIP-CACHE: 1` 强制回源刷新并 `no-store`。
 - **回源**：仅在快照缺失或超过 `BSB_DB_MAX_AGE_SEC` 时，向 `BSB_UPSTREAMS` 请求 `/api/skipSegments/<prefix4>`，把结果写进 `prefix_snapshots` 后**由本地重新组装响应**。上游的 body、状态码、`Content-Type` 都不会被原样转发。
-- **写**：提交与投票必须到达权威服务器，所以先中继（保留 `Authorization`）；上游不可用且允许 `BSB_SURVIVAL_WRITES` 时落 `local_segments` / `local_votes`，读请求会把票数增量叠加、过滤 `votes <= -2`。
+- **写（默认 `BSB_WRITE_MODE=local-first`）**：先写 `local_segments` / `local_votes` 并立即对读请求生效，写完才把原始请求重放给 `BSB_UPSTREAMS`（保留 `Authorization`，超时 `BSB_WRITE_RELAY_TIMEOUT_MS`）。
+  - 中继成功（`< 500`）：行标记 `sync_state='synced'`，响应头 `X-BSB-Write-Sync: synced`；读的时候按内容与上游快照去重，不会重复出现；
+  - 中继失败：行留在 `pending`，响应头 `X-BSB-Write-Sync: pending`，本次提交依然算成功（`BSB_SURVIVAL_WRITES=false` 且完全没配上上游时除外，那种情况直接 `503`）；
+  - **补同步**：每个实例每 `BSB_WRITE_SYNC_INTERVAL_SEC`（默认 30s）最多把 `pending` 队列里的一批（`BSB_WRITE_SYNC_BATCH`）按保存的原始 payload 重放一次，最多试 `BSB_WRITE_SYNC_MAX_ATTEMPTS` 次。补同步不阻塞响应：有 `waitUntil` 就交给平台，否则自生自灭，行还在库里，下次再试。
+  - 补同步只重放 path / content-type / body，**不保存也不重放 `Authorization`**；需要鉴权的上游会把这类行留在 `pending` 直到超过重试上限（用 `dev` 日志看 `sync_error`）。
+- **旧行为**：`BSB_WRITE_MODE=relay-first` 可退回“先中继、上游挂了才落库”。
 - **中继白名单**：`BSB_RELAY_PATHS=/api/update,/api/overview` 这类显式声明才会中继，响应仍由本节点重新包装（`Cache-Control: no-store`、`X-BSB-Data-Source: upstream-relay`）。
 - **`/api/status` 字段与 bsb-server 完全一致**（`uptime`、`commit`、`db`、`startTime`、`processTime`、`redisProcessTime`、`loadavg`、`connections`、`statusRequests`、`hostname`、`postgresStats`、`postgresPrivateStats`、`redisStats`、`role`），镜像没有 Postgres/Redis 时这些子对象保留但全为 0；另加 `upstreamConfigured`、`upstreamHealthy`、`sync` 等 vps 侧同名字段。支持 `/api/status/:field`。`/api/ready` 与上游一样返回纯文本 `OK`。
 - 上游的 `role: "primary"`、`postgresStats`、`commit` 等身份信息一律不外露。
@@ -104,10 +115,12 @@ printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
 | 表 | 用途 |
 | --- | --- |
 | `prefix_snapshots` | 按 `(endpoint, prefix4)` 存的 gzip JSON 快照，回源结果缓存 |
-| `local_segments` | 本地提交的分段（上游不可用时的兜底写） |
+| `local_segments` | 本地提交的分段（默认先写这里，再同步上游） |
 | `local_votes` | 本地票数增量，读取时叠加到分段上 |
 | `kv_cache` | 预留（当前 Vercel 侧未使用，保持与 VPS 表结构一致） |
 | `meta` | `local_revision` 等元信息，用于 ETag 失效 |
+
+同步状态列（`local_segments` / `local_votes` 同构）：`sync_state`（`local`（无同步记录）/`pending`/`synced`）、`synced_at`、`sync_attempts`、`sync_error`、`sync_payload`（原始写请求的 path / content-type / body，用于补同步重放）。旧库会在首次启动时自动 `ALTER TABLE ADD COLUMN` 升级。
 
 ## 导入数据
 
@@ -142,7 +155,9 @@ TURSO_DATABASE_URL="libsql://xxx.turso.io" TURSO_AUTH_TOKEN="..." \
 - 无持久磁盘：`node:sqlite`、embedded replica 都不可用，只能走 Turso 远程 HTTP。
 - 每实例独立冷启动，`serverListCache`（5 分钟内存缓存）命中率低于常驻边缘节点。
 - Vercel 的 CDN 是否缓存仍由平台决定，`X-SKIP-CACHE: 1` 不保证绕过平台已缓存的内容。
-- 当前只实现 `skipSegments` 的本地读写；`lockCategories` 等仍为纯转发。
+- 当前只实现 `skipSegments` 的本地读写；`lockCategories`、`videoLabels`、`portVideo` 等未实现端点直接 `501`，只有写进 `BSB_RELAY_PATHS` 才中继上游。
+- 补同步不带 `Authorization`：需要鉴权的上游写入会在重试上限后停在 `pending`，仍能在本节点读到。
+- 补同步按 UUID 重放“最近一次”投票请求：同一个 UUID 在 `pending` 期间反复投票会合并成最后一次（本地 `delta` 仍然累加）。
 - 本地响应的快照过期判定用 `BSB_DB_MAX_AGE_SEC`，不做后台 SWR（Function 没有常驻进程）。
 
 ## 测试
@@ -153,4 +168,4 @@ TURSO_DATABASE_URL="libsql://xxx.turso.io" TURSO_AUTH_TOKEN="..." \
 node --test vercel/test.mjs
 ```
 
-测试用 `node:sqlite` 内存库模拟 Turso 驱动（`vercel/test/sqlite-driver.mjs`），覆盖驱动协议、本地读、写入兜底、投票与回源缓存。
+测试用 `node:sqlite` 内存库模拟 Turso 驱动（`vercel/test/sqlite-driver.mjs`），覆盖驱动协议、本地读、先落库后同步、补同步重放、同步后去重、投票与回源缓存。

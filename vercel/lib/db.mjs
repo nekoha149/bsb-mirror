@@ -30,14 +30,25 @@ export const SCHEMA_STATEMENTS = [
 		description TEXT NOT NULL DEFAULT '',
 		user_id TEXT NOT NULL DEFAULT '',
 		time_submitted INTEGER NOT NULL,
-		hidden INTEGER NOT NULL DEFAULT 0
+		hidden INTEGER NOT NULL DEFAULT 0,
+		sync_state TEXT NOT NULL DEFAULT 'local',
+		synced_at INTEGER NOT NULL DEFAULT 0,
+		sync_attempts INTEGER NOT NULL DEFAULT 0,
+		sync_error TEXT NOT NULL DEFAULT '',
+		sync_payload TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_local_segments_prefix ON local_segments(prefix)`,
 	`CREATE INDEX IF NOT EXISTS idx_local_segments_video ON local_segments(video_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_local_segments_sync ON local_segments(sync_state, time_submitted)`,
 	`CREATE TABLE IF NOT EXISTS local_votes (
 		uuid TEXT PRIMARY KEY,
 		delta INTEGER NOT NULL DEFAULT 0,
-		updated_at INTEGER NOT NULL
+		updated_at INTEGER NOT NULL,
+		sync_state TEXT NOT NULL DEFAULT 'local',
+		synced_at INTEGER NOT NULL DEFAULT 0,
+		sync_attempts INTEGER NOT NULL DEFAULT 0,
+		sync_error TEXT NOT NULL DEFAULT '',
+		sync_payload TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE TABLE IF NOT EXISTS kv_cache (
 		cache_key TEXT PRIMARY KEY,
@@ -51,6 +62,22 @@ export const SCHEMA_STATEMENTS = [
 		key TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	)`,
+];
+
+// 旧库升级：local_segments / local_votes 加同步状态列。
+// 默认值 'local' 表示这一行没有同步记录（老数据或纯本地节点），读取时照旧叠加。
+const MIGRATION_TABLES = ["local_segments", "local_votes"];
+const MIGRATION_COLUMNS = [
+	["local_segments", "sync_state", "TEXT NOT NULL DEFAULT 'local'"],
+	["local_segments", "synced_at", "INTEGER NOT NULL DEFAULT 0"],
+	["local_segments", "sync_attempts", "INTEGER NOT NULL DEFAULT 0"],
+	["local_segments", "sync_error", "TEXT NOT NULL DEFAULT ''"],
+	["local_segments", "sync_payload", "TEXT NOT NULL DEFAULT ''"],
+	["local_votes", "sync_state", "TEXT NOT NULL DEFAULT 'local'"],
+	["local_votes", "synced_at", "INTEGER NOT NULL DEFAULT 0"],
+	["local_votes", "sync_attempts", "INTEGER NOT NULL DEFAULT 0"],
+	["local_votes", "sync_error", "TEXT NOT NULL DEFAULT ''"],
+	["local_votes", "sync_payload", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 export function sha256Hex(value) {
@@ -127,10 +154,29 @@ export function createMirrorDb(driver, options = {}) {
 	const now = options.now || (() => Date.now());
 	let schemaReady = null;
 
+	async function migrateColumns() {
+		const tableInfos = await driver.batchAll(
+			MIGRATION_TABLES.map((table) => ({ sql: `PRAGMA table_info(${table})` })),
+		);
+		const existing = new Map();
+		MIGRATION_TABLES.forEach((table, index) => {
+			const rows = tableInfos[index] || [];
+			existing.set(table, new Set(rows.map((row) => String(row.name))));
+		});
+		const missing = [];
+		for (const [table, column, definition] of MIGRATION_COLUMNS) {
+			if (existing.get(table)?.has(column)) continue;
+			missing.push({ sql: `ALTER TABLE ${table} ADD COLUMN ${column} ${definition}` });
+		}
+		if (missing.length > 0) await driver.batchRun(missing);
+		return missing.length;
+	}
+
 	function ensureSchema() {
 		if (!schemaReady) {
 			schemaReady = driver
 				.batchRun(SCHEMA_STATEMENTS.map((sql) => ({ sql })))
+				.then(() => migrateColumns())
 				.catch((err) => {
 					schemaReady = null;
 					throw err;
@@ -247,8 +293,9 @@ export function createMirrorDb(driver, options = {}) {
 				sql: `INSERT INTO local_segments (
 					uuid, prefix, video_id, cid, category, action_type,
 					start_time, end_time, video_duration, locked, votes,
-					description, user_id, time_submitted, hidden
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					description, user_id, time_submitted, hidden,
+					sync_state, synced_at, sync_attempts, sync_error, sync_payload
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(uuid) DO NOTHING`,
 				args: [
 					segment.uuid,
@@ -266,11 +313,107 @@ export function createMirrorDb(driver, options = {}) {
 					segment.userID || "",
 					timestamp,
 					0,
+					segment.syncState || "local",
+					Number(segment.syncedAt || 0),
+					0,
+					"",
+					segment.syncPayload || "",
 				],
 			},
 			{ sql: "INSERT INTO meta (key, value) VALUES ('local_revision', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1" },
 		]);
 		return { ...segment, timeSubmitted: timestamp };
+	}
+
+	async function markLocalSegmentsSynced(uuids, timestamp = now()) {
+		const list = (uuids || []).filter(Boolean);
+		if (list.length === 0) return 0;
+		await ensureSchema();
+		const placeholders = list.map(() => "?").join(",");
+		await driver.run(
+			`UPDATE local_segments SET sync_state = 'synced', synced_at = ?, sync_error = ''
+			 WHERE uuid IN (${placeholders})`,
+			[timestamp, ...list],
+		);
+		return list.length;
+	}
+
+	async function recordLocalSegmentsSyncFailure(uuids, error, timestamp = now()) {
+		const list = (uuids || []).filter(Boolean);
+		if (list.length === 0) return 0;
+		await ensureSchema();
+		const placeholders = list.map(() => "?").join(",");
+		await driver.run(
+			`UPDATE local_segments SET sync_state = 'pending',
+				sync_attempts = sync_attempts + 1, sync_error = ?, synced_at = 0
+			 WHERE uuid IN (${placeholders})`,
+			[String(error || "upstream_unavailable").slice(0, 200), ...list],
+		);
+		void timestamp;
+		return list.length;
+	}
+
+	async function getPendingLocalSegments(limit = 5, maxAttempts = 10) {
+		await ensureSchema();
+		return driver.all(
+			`SELECT ${LOCAL_SEGMENT_COLUMNS} FROM local_segments
+			 WHERE sync_state = 'pending' AND sync_attempts < ?
+			 ORDER BY time_submitted ASC LIMIT ?`,
+			[Math.max(1, Number(maxAttempts) || 1), Math.max(1, Number(limit) || 1)],
+		);
+	}
+
+	async function getLocalVotesMap(uuids, options = {}) {
+		const map = new Map();
+		const unique = [...new Set((uuids || []).filter(Boolean))];
+		if (unique.length === 0) return map;
+		const snapshotUpdatedAt = Number(options.snapshotUpdatedAt) || 0;
+		await ensureSchema();
+		const chunkSize = 200;
+		for (let i = 0; i < unique.length; i += chunkSize) {
+			const chunk = unique.slice(i, i + chunkSize);
+			const placeholders = chunk.map(() => "?").join(",");
+			const rows = await driver.all(
+				`SELECT uuid, delta, sync_state, synced_at FROM local_votes WHERE uuid IN (${placeholders})`,
+				chunk,
+			);
+			for (const row of rows) {
+				const syncedAt = Number(row.synced_at) || 0;
+				// 已同步、且上游快照是在同步之后抓的：这一票已经在快照里，不再叠加
+				if (row.sync_state === "synced" && syncedAt > 0 && syncedAt <= snapshotUpdatedAt) {
+					continue;
+				}
+				map.set(row.uuid, Number(row.delta));
+			}
+		}
+		return map;
+	}
+
+	async function getPendingLocalVotes(limit = 5, maxAttempts = 10) {
+		await ensureSchema();
+		return driver.all(
+			`SELECT uuid, delta, sync_payload, sync_attempts FROM local_votes
+			 WHERE sync_state = 'pending' AND sync_attempts < ?
+			 ORDER BY updated_at ASC LIMIT ?`,
+			[Math.max(1, Number(maxAttempts) || 1), Math.max(1, Number(limit) || 1)],
+		);
+	}
+
+	async function markLocalVoteSynced(uuid, timestamp = now()) {
+		await ensureSchema();
+		await driver.run(
+			`UPDATE local_votes SET sync_state = 'synced', synced_at = ?, sync_error = '' WHERE uuid = ?`,
+			[timestamp, String(uuid)],
+		);
+	}
+
+	async function recordLocalVoteSyncFailure(uuid, error) {
+		await ensureSchema();
+		await driver.run(
+			`UPDATE local_votes SET sync_state = 'pending', sync_attempts = sync_attempts + 1,
+				sync_error = ? WHERE uuid = ?`,
+			[String(error || "upstream_unavailable").slice(0, 200), String(uuid)],
+		);
 	}
 
 	async function getVoteDelta(uuid) {
@@ -282,7 +425,13 @@ export function createMirrorDb(driver, options = {}) {
 		return rows[0] ? Number(rows[0].delta) : 0;
 	}
 
-	async function applyLocalVote(uuid, voteType, timestamp = now()) {
+	async function applyLocalVote(uuid, voteType, timestampOrOptions = now(), maybeOptions = {}) {
+		const options =
+			typeof timestampOrOptions === "object" && timestampOrOptions !== null
+				? timestampOrOptions
+				: maybeOptions;
+		const timestamp =
+			typeof timestampOrOptions === "number" ? timestampOrOptions : options.timestamp ?? now();
 		const current = await getVoteDelta(uuid);
 		let nextDelta = current;
 		let step = 0;
@@ -302,10 +451,20 @@ export function createMirrorDb(driver, options = {}) {
 
 		const statements = [
 			{
-				sql: `INSERT INTO local_votes (uuid, delta, updated_at) VALUES (?, ?, ?)
+				sql: `INSERT INTO local_votes (
+					uuid, delta, updated_at, sync_state, synced_at, sync_attempts, sync_error, sync_payload
+				) VALUES (?, ?, ?, ?, 0, 0, '', ?)
 				 ON CONFLICT(uuid) DO UPDATE SET
-					delta = excluded.delta, updated_at = excluded.updated_at`,
-				args: [uuid, nextDelta, timestamp],
+					delta = excluded.delta, updated_at = excluded.updated_at,
+					sync_state = excluded.sync_state, synced_at = 0,
+					sync_error = '', sync_payload = excluded.sync_payload`,
+				args: [
+					uuid,
+					nextDelta,
+					timestamp,
+					options.syncState || "local",
+					options.syncPayload || "",
+				],
 			},
 		];
 		if (step !== 0) {
@@ -320,24 +479,6 @@ export function createMirrorDb(driver, options = {}) {
 		await ensureSchema();
 		await driver.transactionRun(statements);
 		return { uuid, delta: nextDelta, changed: true };
-	}
-
-	async function getLocalVotesMap(uuids) {
-		const map = new Map();
-		const unique = [...new Set((uuids || []).filter(Boolean))];
-		if (unique.length === 0) return map;
-		await ensureSchema();
-		const chunkSize = 200;
-		for (let i = 0; i < unique.length; i += chunkSize) {
-			const chunk = unique.slice(i, i + chunkSize);
-			const placeholders = chunk.map(() => "?").join(",");
-			const rows = await driver.all(
-				`SELECT uuid, delta FROM local_votes WHERE uuid IN (${placeholders})`,
-				chunk,
-			);
-			for (const row of rows) map.set(row.uuid, Number(row.delta));
-		}
-		return map;
 	}
 
 	async function getKvCache(cacheKey) {
@@ -407,13 +548,18 @@ export function createMirrorDb(driver, options = {}) {
 
 	async function getStats() {
 		await ensureSchema();
-		const [endpoints, segments, votes] = await driver.batchAll([
+		const [endpoints, segments, votes, pending] = await driver.batchAll([
 			{
 				sql: `SELECT endpoint, COUNT(*) AS cnt, COALESCE(SUM(item_count), 0) AS items
 				 FROM prefix_snapshots GROUP BY endpoint`,
 			},
 			{ sql: "SELECT COUNT(*) AS cnt FROM local_segments WHERE hidden = 0" },
 			{ sql: "SELECT COUNT(*) AS cnt FROM local_votes" },
+			{
+				sql: `SELECT
+					(SELECT COUNT(*) FROM local_segments WHERE sync_state = 'pending') AS segs,
+					(SELECT COUNT(*) FROM local_votes WHERE sync_state = 'pending') AS votes`,
+			},
 		]);
 		const byEndpoint = {};
 		for (const row of endpoints) {
@@ -426,6 +572,10 @@ export function createMirrorDb(driver, options = {}) {
 			endpoints: byEndpoint,
 			localSegments: Number(segments[0]?.cnt) || 0,
 			localVotes: Number(votes[0]?.cnt) || 0,
+			pendingSync: {
+				segments: Number(pending[0]?.segs) || 0,
+				votes: Number(pending[0]?.votes) || 0,
+			},
 		};
 	}
 
@@ -443,9 +593,15 @@ export function createMirrorDb(driver, options = {}) {
 		getLocalSegmentsByVideo,
 		getLocalSegmentsByUuids,
 		insertLocalSegment,
+		markLocalSegmentsSynced,
+		recordLocalSegmentsSyncFailure,
+		getPendingLocalSegments,
 		getVoteDelta,
 		applyLocalVote,
 		getLocalVotesMap,
+		getPendingLocalVotes,
+		markLocalVoteSynced,
+		recordLocalVoteSyncFailure,
 		getKvCache,
 		putKvCache,
 		getMeta,

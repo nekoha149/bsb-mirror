@@ -432,6 +432,15 @@ test("Turso 持久层：本地读、写入兜底与投票", async (t) => {
 			body: JSON.stringify({ UUID: "seed-0001", type: 7 }),
 		});
 		assert.equal(invalid.status, 400);
+
+		// 本地提交的分段投票：votes 列已经加过，不能再用 delta 叠一次
+		const localSegments = await db.getLocalSegmentsByVideo(SEED_VIDEO);
+		const introRow = localSegments.find((row) => row.category === "intro");
+		const localVote = await local("/api/voteOnSponsorTime?UUID=" + introRow.uuid + "&type=1");
+		assert.equal(localVote.status, 200);
+		const afterVote = await local(`/api/skipSegments?videoID=${SEED_VIDEO}`);
+		const introSeg = (await afterVote.json()).find((seg) => seg.UUID === introRow.uuid);
+		assert.equal(introSeg.votes, 1);
 	});
 
 	await t.test("关闭 SURVIVAL_WRITES 后写请求只读", async () => {
@@ -578,11 +587,111 @@ test("节点模式：自己回应所有 /api，回源只写库不透传", async 
 		assert.equal(payload[0].videoID, SEED_VIDEO);
 	});
 
-	await t.test("写入优先中继给上游，上游挂了才落库", async () => {
+	await t.test("写入先落库：上游正常也先写本地，再标记 synced", async () => {
 		const stack = createLocalStack();
-		const relayBody = JSON.stringify([
-			{ UUID: "remote-0001", category: "sponsor", segment: [7, 8] },
+		const calls = [];
+		t.mock.method(globalThis, "fetch", async (url, init) => {
+			calls.push({ url, method: init?.method });
+			return new Response(JSON.stringify([{ UUID: "remote-0001" }]), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		});
+		const res = await handleBsbRequest({
+			request: new Request("https://mirror.example/api/skipSegments", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					videoID: SEED_VIDEO,
+					segments: [{ segment: [7, 8], category: "sponsor" }],
+				}),
+			}),
+			env: { BSB_UPSTREAMS: "https://alive.example" },
+			localApi: stack.localApi,
+		});
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("x-bsb-data-source"), "local-db");
+		assert.equal(res.headers.get("x-bsb-write-sync"), "synced");
+		// 响应体是本地生成的分段，不是上游原样返回
+		const created = await res.json();
+		assert.match(created[0].UUID, /^[a-f0-9]{65}$/);
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].url, "https://alive.example/api/skipSegments");
+		const rows = await stack.db.getLocalSegmentsByVideo(SEED_VIDEO);
+		assert.equal(rows.length, 1);
+		assert.equal(rows[0].sync_state, "synced");
+	});
+
+	await t.test("上游挂掉时写入留在本地库，下次请求补同步", async () => {
+		const stack = createLocalStack({ BSB_WRITE_SYNC_INTERVAL_SEC: "0" });
+		let upstreamAlive = false;
+		const relayed = [];
+		t.mock.method(globalThis, "fetch", async (url, init) => {
+			if (!upstreamAlive) throw new Error("ECONNREFUSED");
+			relayed.push({ url, method: init?.method, body: init?.body });
+			return new Response("OK", { status: 200 });
+		});
+
+		const submit = await handleBsbRequest({
+			request: new Request("https://mirror.example/api/skipSegments", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					videoID: SEED_VIDEO,
+					segments: [{ segment: [11, 12], category: "intro" }],
+				}),
+			}),
+			env: { BSB_UPSTREAMS: "https://alive.example" },
+			localApi: stack.localApi,
+		});
+		assert.equal(submit.status, 200);
+		assert.equal(submit.headers.get("x-bsb-write-sync"), "pending");
+		const pending = await stack.db.getPendingLocalSegments(10);
+		assert.equal(pending.length, 1);
+		assert.equal(pending[0].sync_attempts, 1);
+
+		// 上游恢复：补同步把 pending 重放出去
+		upstreamAlive = true;
+		const result = await stack.localApi.flushPendingWrites({
+			BSB_UPSTREAMS: "https://alive.example",
+		});
+		assert.equal(result.segments, 1);
+		assert.equal(relayed.length, 1);
+		assert.equal(relayed[0].url, "https://alive.example/api/skipSegments");
+		assert.match(relayed[0].body, /"intro"/);
+		assert.equal((await stack.db.getPendingLocalSegments(10)).length, 0);
+
+		// 同步后读取不会出现重复：上游快照里同样的分段按内容去重
+		await stack.db.putPrefixSnapshot("skipSegments", SEED_PREFIX, [
+			{
+				videoID: SEED_VIDEO,
+				segments: [
+					{
+						cid: "",
+						category: "intro",
+						actionType: "skip",
+						segment: [11, 12],
+						UUID: "upstream-copy",
+						votes: 1,
+					},
+				],
+			},
 		]);
+		const readBack = await handleBsbRequest({
+			request: new Request(
+				`https://mirror.example/api/skipSegments?videoID=${SEED_VIDEO}`,
+			),
+			env: {},
+			localApi: stack.localApi,
+		});
+		const segments = await readBack.json();
+		assert.equal(segments.length, 1);
+		assert.match(segments[0].UUID, /^[a-f0-9]{65}$/);
+	});
+
+	await t.test("BSB_WRITE_MODE=relay-first 仍可退回旧行为", async () => {
+		const stack = createLocalStack({ BSB_WRITE_MODE: "relay-first" });
+		const relayBody = JSON.stringify([{ UUID: "remote-0001" }]);
 		t.mock.method(globalThis, "fetch", async () =>
 			new Response(relayBody, {
 				status: 200,
@@ -601,10 +710,9 @@ test("节点模式：自己回应所有 /api，回源只写库不透传", async 
 			env: { BSB_UPSTREAMS: "https://alive.example" },
 			localApi: stack.localApi,
 		});
-		assert.equal(res.status, 200);
 		assert.equal(res.headers.get("x-bsb-data-source"), "upstream-relay");
 		assert.equal(await res.text(), relayBody);
-		assert.equal(await stack.db.getLocalSegmentsByVideo(SEED_VIDEO).then((r) => r.length), 0);
+		assert.equal((await stack.db.getLocalSegmentsByVideo(SEED_VIDEO)).length, 0);
 	});
 
 	await t.test("/api/update 走数据源 + 本地缓存，第二次不再回源", async () => {

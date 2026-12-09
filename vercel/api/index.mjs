@@ -12,6 +12,11 @@ function resolveLocalApi(env) {
 		env.BSB_RELAY_PATHS || "",
 		env.BSB_SURVIVAL_WRITES || "",
 		env.BSB_DB_TIMEOUT_MS || "",
+		env.BSB_WRITE_MODE || "",
+		env.BSB_WRITE_RELAY_TIMEOUT_MS || "",
+		env.BSB_WRITE_SYNC_INTERVAL_SEC || "",
+		env.BSB_WRITE_SYNC_BATCH || "",
+		env.BSB_WRITE_SYNC_MAX_ATTEMPTS || "",
 	].join("|");
 	if (cachedKey === key) return cachedLocalApi;
 	cachedKey = key;

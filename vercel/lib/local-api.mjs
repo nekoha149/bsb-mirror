@@ -83,6 +83,16 @@ function parseArrayParam(searchParams, singularKey, pluralKey) {
 	return null;
 }
 
+function segmentContentKey(videoID, start, end, category, actionType) {
+	return [
+		String(videoID ?? ""),
+		Number(start),
+		Number(end),
+		String(category ?? ""),
+		String(actionType ?? "skip"),
+	].join("|");
+}
+
 function generateSegmentUuid() {
 	const bytes = new Uint8Array(32);
 	if (!globalThis.crypto?.getRandomValues) {
@@ -114,6 +124,15 @@ export function mergeAndFilterSegments({
 }) {
 	const byVideo = new Map();
 	const seenUuids = new Set();
+	// 已经同步到上游的本地分段：上游快照里可能已经有一份，按内容去重，避免重复展示
+	const syncedKeys = new Set();
+	for (const row of localRows || []) {
+		if (!row || row.hidden) continue;
+		if (row.sync_state !== "synced") continue;
+		syncedKeys.add(
+			segmentContentKey(row.video_id, row.start_time, row.end_time, row.category, row.action_type),
+		);
+	}
 
 	for (const entry of snapshotItems || []) {
 		if (!entry?.videoID || !Array.isArray(entry.segments)) continue;
@@ -124,11 +143,28 @@ export function mergeAndFilterSegments({
 		const list = [];
 		for (const seg of entry.segments) {
 			if (seg?.UUID) seenUuids.add(seg.UUID);
+			if (
+				syncedKeys.size > 0 &&
+				Array.isArray(seg?.segment) &&
+				syncedKeys.has(
+					segmentContentKey(
+						entry.videoID,
+						seg.segment[0],
+						seg.segment[1],
+						seg.category,
+						seg.actionType,
+					),
+				)
+			) {
+				continue;
+			}
 			list.push({ ...seg });
 		}
 		byVideo.set(entry.videoID, list);
 	}
 
+	// 本地行里带来的票数已经写进 votes 列，不能再叠一次 delta
+	const localOrigin = new Set();
 	for (const row of localRows || []) {
 		if (!row || row.hidden) continue;
 		if (exactVideoID && row.video_id !== exactVideoID) continue;
@@ -137,6 +173,7 @@ export function mergeAndFilterSegments({
 		}
 		if (seenUuids.has(row.uuid)) continue;
 		seenUuids.add(row.uuid);
+		localOrigin.add(row.uuid);
 		let list = byVideo.get(row.video_id);
 		if (!list) {
 			list = [];
@@ -149,7 +186,7 @@ export function mergeAndFilterSegments({
 	for (const [videoID, segments] of byVideo.entries()) {
 		const filtered = [];
 		for (const seg of segments) {
-			const delta = votesMap.get(seg.UUID) || 0;
+			const delta = localOrigin.has(seg.UUID) ? 0 : votesMap.get(seg.UUID) || 0;
 			const effectiveVotes = Number(seg.votes ?? 0) + delta;
 			if (effectiveVotes <= -2) continue;
 			if (cid && String(seg.cid) !== String(cid)) continue;
@@ -196,14 +233,47 @@ export function createLocalApi({
 		.map((item) => item.trim())
 		.filter(Boolean);
 
+	// 写入模式：local-first（默认，先落库再同步上游）或 relay-first（旧行为，先中继）
+	const writeMode =
+		String(env.BSB_WRITE_MODE || "local-first").toLowerCase() === "relay-first"
+			? "relay-first"
+			: "local-first";
+	const parsedRelayTimeout = Number(env.BSB_WRITE_RELAY_TIMEOUT_MS ?? 0);
+	const writeRelayTimeoutMs =
+		Number.isFinite(parsedRelayTimeout) && parsedRelayTimeout > 0
+			? parsedRelayTimeout
+			: Math.min(upstreamTimeoutMs, 3000);
+	const parsedSyncInterval = Number(env.BSB_WRITE_SYNC_INTERVAL_SEC ?? 30);
+	const syncIntervalMs =
+		Number.isFinite(parsedSyncInterval) && parsedSyncInterval >= 0
+			? parsedSyncInterval * 1000
+			: 30_000;
+	const parsedSyncBatch = Number(env.BSB_WRITE_SYNC_BATCH ?? 5);
+	const syncBatch =
+		Number.isFinite(parsedSyncBatch) && parsedSyncBatch > 0
+			? Math.min(20, Math.trunc(parsedSyncBatch))
+			: 5;
+	const parsedSyncAttempts = Number(env.BSB_WRITE_SYNC_MAX_ATTEMPTS ?? 10);
+	const syncMaxAttempts =
+		Number.isFinite(parsedSyncAttempts) && parsedSyncAttempts > 0
+			? Math.trunc(parsedSyncAttempts)
+			: 10;
+
 	// 最近一次回源结果，供 /api/status 的 upstreamHealthy 如实反映
 	let lastRefresh = null;
+	// 上一次补同步时间，避免每个请求都把 pending 队列扫一遍
+	let lastSyncAt = now();
 
 	function describe() {
 		return {
 			mode,
 			storage: "turso",
 			survivalWrites,
+			writeMode,
+			writeRelayTimeoutMs,
+			syncIntervalSec: Math.round(syncIntervalMs / 1000),
+			syncBatch,
+			syncMaxAttempts,
 			maxAgeSec: Math.round(maxAgeMs / 1000),
 			upstreamTimeoutMs,
 			relayPaths,
@@ -217,11 +287,11 @@ export function createLocalApi({
 		return fn;
 	}
 
-	async function fetchUpstream(url, init = {}) {
+	async function fetchUpstream(url, init = {}, timeoutMs = upstreamTimeoutMs) {
 		const controller =
 			typeof AbortController === "function" ? new AbortController() : null;
 		const timer = controller
-			? setTimeout(() => controller.abort(), upstreamTimeoutMs)
+			? setTimeout(() => controller.abort(), timeoutMs)
 			: null;
 		try {
 			return await resolveFetch()(url, {
@@ -344,7 +414,9 @@ export function createLocalApi({
 		let output = mergeAndFilterSegments(mergeArgs);
 		const uuids = collectUuids(output);
 		if (uuids.length > 0) {
-			const votesMap = await db.getLocalVotesMap(uuids);
+			const votesMap = await db.getLocalVotesMap(uuids, {
+				snapshotUpdatedAt: context.snapshot?.updatedAt || 0,
+			});
 			if (votesMap.size > 0) {
 				output = mergeAndFilterSegments({ ...mergeArgs, votesMap });
 			}
@@ -399,22 +471,27 @@ export function createLocalApi({
 		});
 	}
 
-	async function relayWrite({ request, url, method, body, scopedEnv }) {
+	async function relayWrite({ request, url, method, body, scopedEnv, timeoutMs }) {
 		const upstreams = resolveUpstreams(scopedEnv, method, false);
 		const authorization = request.headers.get("authorization");
 		for (const { origin } of upstreams) {
 			try {
-				const res = await fetchUpstream(`${origin}${url.pathname}${url.search}`, {
-					method,
-					body,
-					headers: {
-						"content-type":
-							request.headers.get("content-type") || "application/json",
-						accept: "application/json",
-						...(authorization ? { authorization } : {}),
+				const res = await fetchUpstream(
+					`${origin}${url.pathname}${url.search}`,
+					{
+						method,
+						body,
+						headers: {
+							"content-type":
+								request.headers.get("content-type") || "application/json",
+							accept: "application/json",
+							...(authorization ? { authorization } : {}),
+						},
 					},
-				});
+					timeoutMs ?? upstreamTimeoutMs,
+				);
 				if (res.status < 500) return res;
+				await consumeResponse(res);
 			} catch {
 				continue;
 			}
@@ -422,34 +499,73 @@ export function createLocalApi({
 		return null;
 	}
 
-	async function handleSubmit({ request, url, method, body, scopedEnv }) {
-		const relayed = await relayWrite({ request, url, method, body, scopedEnv });
-		if (relayed) {
-			const text = await relayed.text();
-			return new Response(text, {
-				status: relayed.status,
-				headers: {
-					"Content-Type":
-						relayed.headers.get("content-type") || "application/json; charset=utf-8",
-					"Cache-Control": "no-store",
-					...corsHeaders({ "X-BSB-Data-Source": "upstream-relay" }),
-				},
-			});
+	async function consumeResponse(res) {
+		try {
+			await res.text();
+		} catch {
+			// 丢弃响应体：我们只用状态码
 		}
+		return res.status;
+	}
 
-		if (!survivalWrites) {
-			return jsonResponse(
-				{ ok: false, error: "mirror_read_only_offline" },
-				{ status: 503, method, headers: { "Cache-Control": "no-store" } },
-			);
+	function readOnlyResponse(method) {
+		return jsonResponse(
+			{ ok: false, error: "mirror_read_only_offline" },
+			{ status: 503, method, headers: { "Cache-Control": "no-store" } },
+		);
+	}
+
+	function writeHeaders(state, upstreamStatus) {
+		return {
+			"Cache-Control": "no-store",
+			"X-BSB-Data-Source": "local-db",
+			"X-BSB-Write-Mode": writeMode,
+			"X-BSB-Write-Sync": state,
+			...(upstreamStatus ? { "X-BSB-Upstream-Status": String(upstreamStatus) } : {}),
+		};
+	}
+
+	function decodeBodyText(body) {
+		if (!body || body.byteLength === 0) return "";
+		return new TextDecoder().decode(body);
+	}
+
+	// 把原始写请求存进 sync_payload，以便补同步时原样重放（不存 Authorization）
+	function makeRelayPayload({ request, url, method, body }) {
+		return JSON.stringify({
+			path: `${url.pathname}${url.search}`,
+			method,
+			contentType: request.headers.get("content-type") || "application/json",
+			body: decodeBodyText(body),
+		});
+	}
+
+	function parseRelayPayload(raw, fallbackPath) {
+		let meta = {};
+		try {
+			meta = JSON.parse(raw || "{}") || {};
+		} catch {
+			meta = {};
 		}
+		return {
+			path:
+				typeof meta.path === "string" && meta.path.startsWith("/api/")
+					? meta.path
+					: fallbackPath,
+			method: typeof meta.method === "string" ? meta.method.toUpperCase() : "POST",
+			contentType:
+				typeof meta.contentType === "string" ? meta.contentType : "application/json",
+			body: typeof meta.body === "string" ? meta.body : "",
+		};
+	}
 
+	function parseSubmit({ url, method, body }) {
 		let parsed = {};
 		if (body && body.byteLength > 0) {
 			try {
-				parsed = JSON.parse(new TextDecoder().decode(body));
+				parsed = JSON.parse(decodeBodyText(body));
 			} catch {
-				return textResponse("Invalid JSON body.", { status: 400, method });
+				return { error: textResponse("Invalid JSON body.", { status: 400, method }) };
 			}
 		}
 
@@ -481,14 +597,13 @@ export function createLocalApi({
 		}
 
 		if (!videoID || !Array.isArray(rawSegments) || rawSegments.length === 0) {
-			return textResponse("Invalid submission payload.", { status: 400, method });
+			return { error: textResponse("Invalid submission payload.", { status: 400, method }) };
 		}
 
-		const created = [];
-		const prefix4 = videoPrefix4(videoID);
+		const segments = [];
 		for (const item of rawSegments) {
 			if (!item || !Array.isArray(item.segment) || item.segment.length !== 2) {
-				return textResponse("Invalid segment tuple.", { status: 400, method });
+				return { error: textResponse("Invalid segment tuple.", { status: 400, method }) };
 			}
 			const startTime = Number(item.segment[0]);
 			const endTime = Number(item.segment[1]);
@@ -501,66 +616,30 @@ export function createLocalApi({
 				endTime < startTime ||
 				!category
 			) {
-				return textResponse("Invalid segment bounds or category.", {
-					status: 400,
-					method,
-				});
+				return {
+					error: textResponse("Invalid segment bounds or category.", {
+						status: 400,
+						method,
+					}),
+				};
 			}
-			const uuid = generateSegmentUuid();
-			await db.insertLocalSegment({
-				uuid,
-				prefix: prefix4,
-				videoID,
-				cid,
-				category,
-				actionType,
+			segments.push({
 				startTime,
 				endTime,
-				videoDuration,
-				locked: 0,
-				votes: 0,
+				category,
+				actionType,
 				description: String(item.description || ""),
-				userID: userID ? sha256Hex(userID) : "",
-				timeSubmitted: now(),
 			});
-			created.push({ UUID: uuid, category, segment: [startTime, endTime] });
 		}
 
-		return jsonResponse(created, {
-			method,
-			headers: {
-				"Cache-Control": "no-store",
-				"X-BSB-Data-Source": "local-db",
-			},
-		});
+		return { payload: { videoID, cid, userID, videoDuration, segments } };
 	}
 
-	async function handleVote({ request, url, method, body, scopedEnv }) {
-		const relayed = await relayWrite({ request, url, method, body, scopedEnv });
-		if (relayed) {
-			const text = await relayed.text();
-			return new Response(text, {
-				status: relayed.status,
-				headers: {
-					"Content-Type":
-						relayed.headers.get("content-type") || "text/plain; charset=utf-8",
-					"Cache-Control": "no-store",
-					...corsHeaders({ "X-BSB-Data-Source": "upstream-relay" }),
-				},
-			});
-		}
-
-		if (!survivalWrites) {
-			return jsonResponse(
-				{ ok: false, error: "mirror_read_only_offline" },
-				{ status: 503, method, headers: { "Cache-Control": "no-store" } },
-			);
-		}
-
+	function parseVote({ url, method, body }) {
 		let parsed = {};
 		if (body && body.byteLength > 0) {
 			try {
-				parsed = JSON.parse(new TextDecoder().decode(body));
+				parsed = JSON.parse(decodeBodyText(body));
 			} catch {
 				parsed = {};
 			}
@@ -568,13 +647,271 @@ export function createLocalApi({
 		const uuid = String(parsed.UUID || url.searchParams.get("UUID") || "").trim();
 		const voteType = Number(parsed.type ?? url.searchParams.get("type"));
 		if (!uuid || ![0, 1, 20].includes(voteType)) {
-			return textResponse("Invalid vote parameters.", { status: 400, method });
+			return { error: textResponse("Invalid vote parameters.", { status: 400, method }) };
 		}
-		await db.applyLocalVote(uuid, voteType);
+		return { uuid, voteType };
+	}
+
+	async function commitLocalSegments({ payload, syncState, syncPayload }) {
+		const created = [];
+		const prefix4 = videoPrefix4(payload.videoID);
+		for (const item of payload.segments) {
+			const uuid = generateSegmentUuid();
+			await db.insertLocalSegment({
+				uuid,
+				prefix: prefix4,
+				videoID: payload.videoID,
+				cid: payload.cid,
+				category: item.category,
+				actionType: item.actionType,
+				startTime: item.startTime,
+				endTime: item.endTime,
+				videoDuration: payload.videoDuration,
+				locked: 0,
+				votes: 0,
+				description: item.description,
+				userID: payload.userID ? sha256Hex(payload.userID) : "",
+				timeSubmitted: now(),
+				syncState,
+				syncPayload,
+			});
+			created.push({
+				UUID: uuid,
+				category: item.category,
+				segment: [item.startTime, item.endTime],
+			});
+		}
+		return created;
+	}
+
+	async function handleSubmit({ request, url, method, body, scopedEnv }) {
+		const parsedSubmit = parseSubmit({ url, method, body });
+		if (parsedSubmit.error) return parsedSubmit.error;
+
+		if (writeMode === "relay-first") {
+			const relayed = await relayWrite({ request, url, method, body, scopedEnv });
+			if (relayed) {
+				const text = await relayed.text();
+				return new Response(text, {
+					status: relayed.status,
+					headers: {
+						"Content-Type":
+							relayed.headers.get("content-type") ||
+							"application/json; charset=utf-8",
+						"Cache-Control": "no-store",
+						...corsHeaders({ "X-BSB-Data-Source": "upstream-relay" }),
+					},
+				});
+			}
+			if (!survivalWrites) return readOnlyResponse(method);
+			const created = await commitLocalSegments({
+				payload: parsedSubmit.payload,
+				syncState: "local",
+				syncPayload: "",
+			});
+			return jsonResponse(created, {
+				method,
+				headers: { "Cache-Control": "no-store", "X-BSB-Data-Source": "local-db" },
+			});
+		}
+
+		const upstreams = resolveUpstreams(scopedEnv, method, false);
+		if (!survivalWrites && upstreams.length === 0) return readOnlyResponse(method);
+
+		// 先落库：提交永远不因为上游抖动而丢失
+		const created = await commitLocalSegments({
+			payload: parsedSubmit.payload,
+			syncState: "pending",
+			syncPayload: makeRelayPayload({ request, url, method, body }),
+		});
+		const uuids = created.map((item) => item.UUID);
+
+		// 再同步上游：失败只是标记 pending，不影响本次响应
+		const relayed = await relayWrite({
+			request,
+			url,
+			method,
+			body,
+			scopedEnv,
+			timeoutMs: writeRelayTimeoutMs,
+		});
+		if (relayed) {
+			const upstreamStatus = await consumeResponse(relayed);
+			if (upstreamStatus < 500) {
+				await db.markLocalSegmentsSynced(uuids, now());
+				return jsonResponse(created, {
+					method,
+					headers: writeHeaders("synced", upstreamStatus),
+				});
+			}
+			await db.recordLocalSegmentsSyncFailure(uuids, `upstream_${upstreamStatus}`);
+			return jsonResponse(created, {
+				method,
+				headers: writeHeaders("pending", upstreamStatus),
+			});
+		}
+
+		await db.recordLocalSegmentsSyncFailure(uuids, "upstream_unavailable");
+		return jsonResponse(created, { method, headers: writeHeaders("pending") });
+	}
+
+	async function handleVote({ request, url, method, body, scopedEnv }) {
+		const parsedVote = parseVote({ url, method, body });
+		if (parsedVote.error) return parsedVote.error;
+
+		if (writeMode === "relay-first") {
+			const relayed = await relayWrite({ request, url, method, body, scopedEnv });
+			if (relayed) {
+				const text = await relayed.text();
+				return new Response(text, {
+					status: relayed.status,
+					headers: {
+						"Content-Type":
+							relayed.headers.get("content-type") || "text/plain; charset=utf-8",
+						"Cache-Control": "no-store",
+						...corsHeaders({ "X-BSB-Data-Source": "upstream-relay" }),
+					},
+				});
+			}
+			if (!survivalWrites) return readOnlyResponse(method);
+			await db.applyLocalVote(parsedVote.uuid, parsedVote.voteType);
+			return textResponse("OK", {
+				method,
+				headers: { "Cache-Control": "no-store", "X-BSB-Data-Source": "local-db" },
+			});
+		}
+
+		const upstreams = resolveUpstreams(scopedEnv, method, false);
+		if (!survivalWrites && upstreams.length === 0) return readOnlyResponse(method);
+
+		// 先落库（票数当场生效），再中继给权威上游
+		await db.applyLocalVote(parsedVote.uuid, parsedVote.voteType, {
+			syncState: "pending",
+			syncPayload: makeRelayPayload({ request, url, method, body }),
+		});
+
+		const relayed = await relayWrite({
+			request,
+			url,
+			method,
+			body,
+			scopedEnv,
+			timeoutMs: writeRelayTimeoutMs,
+		});
+		let state = "pending";
+		let upstreamStatus = 0;
+		if (relayed) {
+			upstreamStatus = await consumeResponse(relayed);
+			if (upstreamStatus < 500) {
+				await db.markLocalVoteSynced(parsedVote.uuid, now());
+				state = "synced";
+			} else {
+				await db.recordLocalVoteSyncFailure(
+					parsedVote.uuid,
+					`upstream_${upstreamStatus}`,
+				);
+			}
+		} else {
+			await db.recordLocalVoteSyncFailure(parsedVote.uuid, "upstream_unavailable");
+		}
+
 		return textResponse("OK", {
 			method,
-			headers: { "Cache-Control": "no-store", "X-BSB-Data-Source": "local-db" },
+			headers: writeHeaders(state, upstreamStatus),
 		});
+	}
+
+	// 补同步：把 pending 队列里的写入按原始 payload 重放给上游（不带 Authorization）
+	async function relayPendingWrite({ payload, upstreams, fallbackPath }) {
+		const meta = parseRelayPayload(payload, fallbackPath);
+		let lastError = "upstream_unavailable";
+		for (const { origin } of upstreams) {
+			try {
+				const res = await fetchUpstream(
+					`${origin}${meta.path}`,
+					{
+						method: meta.method,
+						...(meta.body ? { body: meta.body } : {}),
+						headers: {
+							"content-type": meta.contentType,
+							accept: "application/json",
+						},
+					},
+					writeRelayTimeoutMs,
+				);
+				const status = await consumeResponse(res);
+				if (status < 500) return { ok: true, status };
+				lastError = `upstream_${status}`;
+			} catch (err) {
+				lastError = err instanceof Error ? err.message : "upstream_unavailable";
+			}
+		}
+		return { ok: false, error: lastError };
+	}
+
+	async function flushPendingWrites(scopedEnv = env) {
+		const upstreams = resolveUpstreams(scopedEnv, "POST", false);
+		if (upstreams.length === 0) {
+			return { upstreams: 0, segments: 0, votes: 0, attempted: 0, skipped: "no_upstream" };
+		}
+		const pendingSegments = await db.getPendingLocalSegments(syncBatch, syncMaxAttempts);
+		const pendingVotes = await db.getPendingLocalVotes(syncBatch, syncMaxAttempts);
+		let syncedSegments = 0;
+		let syncedVotes = 0;
+
+		for (const row of pendingSegments) {
+			const result = await relayPendingWrite({
+				payload: row.sync_payload,
+				upstreams,
+				fallbackPath: "/api/skipSegments",
+			});
+			if (result.ok) {
+				await db.markLocalSegmentsSynced([row.uuid], now());
+				syncedSegments += 1;
+			} else {
+				await db.recordLocalSegmentsSyncFailure([row.uuid], result.error);
+			}
+		}
+
+		for (const row of pendingVotes) {
+			const result = await relayPendingWrite({
+				payload: row.sync_payload,
+				upstreams,
+				fallbackPath: "/api/voteOnSponsorTime",
+			});
+			if (result.ok) {
+				await db.markLocalVoteSynced(row.uuid, now());
+				syncedVotes += 1;
+			} else {
+				await db.recordLocalVoteSyncFailure(row.uuid, result.error);
+			}
+		}
+
+		lastSyncAt = now();
+		return {
+			upstreams: upstreams.length,
+			segments: syncedSegments,
+			votes: syncedVotes,
+			attempted: pendingSegments.length + pendingVotes.length,
+		};
+	}
+
+	// 不阻塞响应：有 waitUntil 就交给平台，否则让它自生自灭，pending 行下次还会被捞出来
+	function schedulePendingSync(scopedEnv) {
+		if (writeMode !== "local-first") return;
+		if (now() - lastSyncAt < syncIntervalMs) return;
+		lastSyncAt = now();
+		const promise = flushPendingWrites(scopedEnv).catch(() => {});
+		const waitUntil = globalThis.waitUntil;
+		if (typeof waitUntil === "function") {
+			try {
+				waitUntil.call(globalThis, promise);
+				return;
+			} catch {
+				// 退化为普通后台任务
+			}
+		}
+		void promise;
 	}
 
 	async function handleSegmentInfo({ url, method }) {
@@ -745,6 +1082,8 @@ export function createLocalApi({
 		const pathname = url.pathname;
 		// 上游链按请求级 env 解析，方便部署后热改变量
 		const scopedEnv = callEnv || env;
+		// 顶多每个 syncIntervalSec 抽一次空，把 pending 写入补送给上游
+		schedulePendingSync(scopedEnv);
 
 		if (pathname === "/api/skipSegments" || prefixFromPath(pathname) !== null) {
 			if (isRead) {
@@ -811,6 +1150,7 @@ export function createLocalApi({
 		statusExtra,
 		ownApi,
 		db,
+		flushPendingWrites,
 		// 兼容共享代理的旧钩子：node 模式下只会走 ownApi
 		async handle(payload) {
 			if (payload.phase !== "own") return null;

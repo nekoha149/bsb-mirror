@@ -26,7 +26,7 @@
 2. **EdgeOne 邊緣代理（`functions/`）**
    部署在 Tencent EdgeOne Makers，負責邊緣快取（Cache API 顯式寫入，預設 20 分鐘、`stale-if-error=86400`）與多上游故障切換。未填任何上游環境變數時，`/api/*` 會直接回傳 `503 upstream_not_configured`。
 3. **Vercel 镜像节点（`vercel/`）**
-   独立的镜像节点而非代理：`/api/*` 的每个响应都由它自己产生，数据存放在 **Turso（libSQL）**，上游只作为按需回源的数据来源；未实现的端点直接 `501`，不透传上游响应（提交/投票仍需中继给权威服务器）。零 npm 依赖（Turso 走 SQL-over-HTTP）。部署、环境变量与限制见 [`vercel/README.md`](vercel/README.md)。
+   独立的镜像节点而非代理：`/api/*` 的每个响应都由它自己产生，数据存放在 **Turso（libSQL）**，上游只作为按需回源的数据来源和写入同步目标；未实现的端点直接 `501`，不透传上游响应。提交/投票**先落库再同步上游**（同步失败留 `pending`，之后补同步重放），只有 `BSB_WRITE_MODE=relay-first` 才回到「先中继」的旧行为。零 npm 依赖（Turso 走 SQL-over-HTTP）。部署、环境变量与限制见 [`vercel/README.md`](vercel/README.md)。
 
 ```text
 Client / BiliFlashDrop
@@ -46,7 +46,7 @@ Client / BiliFlashDrop
   ├─ 讀取只從 Turso (libSQL) 出資料
   │             ├─ prefix_snapshots：按需回源一個 prefix 後寫入
   │             └─ local_segments / local_votes：本地寫入與投票
-  └─ 寫入（提交／投票）優先中繼給權威上游，上游離線才落庫
+  └─ 寫入（提交／投票）先寫 Turso，再同步上游；失敗的行留 pending 等下次重放
 ```
 
 ---
