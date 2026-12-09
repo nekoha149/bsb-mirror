@@ -348,7 +348,11 @@ function buildClientResponse(
 async function tryLocal(localApi, payload) {
 	try {
 		return (await localApi.handle(payload)) || null;
-	} catch {
+	} catch (err) {
+		// 不要把异常吞得无影无踪：Function 日志需要能看出是 DB 还是上游的问题
+		console.error(
+			`[bsb-mirror] local API failed for ${payload?.url?.pathname || "unknown"}: ${err?.stack || err}`,
+		);
 		return null;
 	}
 }

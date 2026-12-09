@@ -572,6 +572,97 @@ test("Turso 持久层：本地读、写入兜底与投票", async (t) => {
 	});
 });
 
+test("旧库升级：缺少 sync_* 列时先迁移再建索引，不会让 ensureSchema 失败", async () => {
+	const driver = createSqliteDriver();
+	// 86ae0ea 时代的表结构：local_segments / local_votes 没有 sync_* 列
+	await driver.run(`CREATE TABLE prefix_snapshots (
+		endpoint TEXT NOT NULL, prefix TEXT NOT NULL, payload_gz BLOB, etag TEXT,
+		updated_at INTEGER NOT NULL, item_count INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (endpoint, prefix))`);
+	await driver.run(`CREATE TABLE local_segments (
+		uuid TEXT PRIMARY KEY, prefix TEXT NOT NULL, video_id TEXT NOT NULL,
+		cid TEXT NOT NULL, category TEXT NOT NULL, action_type TEXT NOT NULL,
+		start_time REAL NOT NULL, end_time REAL NOT NULL,
+		video_duration REAL NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0,
+		votes INTEGER NOT NULL DEFAULT 0, description TEXT NOT NULL DEFAULT '',
+		user_id TEXT NOT NULL DEFAULT '', time_submitted INTEGER NOT NULL,
+		hidden INTEGER NOT NULL DEFAULT 0)`);
+	await driver.run(`CREATE TABLE local_votes (
+		uuid TEXT PRIMARY KEY, delta INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL)`);
+	await driver.run(`CREATE TABLE kv_cache (
+		cache_key TEXT PRIMARY KEY, status INTEGER NOT NULL,
+		content_type TEXT NOT NULL, payload_gz BLOB NOT NULL, etag TEXT,
+		updated_at INTEGER NOT NULL)`);
+	await driver.run(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+
+	const db = createMirrorDb(driver, { now: () => 1_000_000 });
+	try {
+		// 迁移前这里会报 “no such column: sync_state”
+		const ctx = await db.fetchPrefixContext("skipSegments", "0000");
+		assert.equal(ctx.snapshot, null);
+		assert.deepEqual(ctx.localRows, []);
+		assert.equal(ctx.revision, "0");
+
+		const videoID = "BV1LegacyDb";
+		const inserted = await db.insertLocalSegmentsBatch([
+			{
+				uuid: "e".repeat(65),
+				prefix: videoPrefix4(videoID),
+				videoID,
+				cid: "",
+				category: "sponsor",
+				actionType: "skip",
+				startTime: 1,
+				endTime: 2,
+				syncState: "pending",
+				syncPayload: "{}",
+			},
+		]);
+		assert.equal(inserted.length, 1);
+		assert.equal((await db.getPendingLocalSegments(5, 10)).length, 1);
+		assert.equal((await db.getStats()).localSegments, 1);
+
+		// 升级后的旧库能直接回应请求，不再退化成 502 local_api_unavailable
+		const localApi = createLocalApi({
+			db,
+			env: { BSB_DB_MODE: "local-first" },
+		});
+		const res = await handleBsbRequest({
+			request: new Request("https://mirror.example/api/skipSegments/0000"),
+			env: {},
+			localApi,
+		});
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("x-bsb-data-source"), "local-db");
+		assert.ok(Array.isArray(await res.json()));
+	} finally {
+		driver.close();
+	}
+});
+
+test("旧库升级：PRAGMA 不可用时退化为盲加列，重复列不报错", async () => {
+	const inner = createSqliteDriver();
+	const driver = {
+		...inner,
+		async batchAll(statements) {
+			if (statements.some((item) => /^\s*PRAGMA/i.test(item.sql))) {
+				throw new Error("SQL_INPUT_ERROR: PRAGMA not allowed");
+			}
+			return inner.batchAll(statements);
+		},
+	};
+	const db = createMirrorDb(driver, { now: () => 1_000_000 });
+	try {
+		// 表已由 TABLE_STATEMENTS 建好，盲加列会全部撞上 duplicate column name
+		const ctx = await db.fetchPrefixContext("skipSegments", "0000");
+		assert.equal(ctx.snapshot, null);
+		assert.equal((await db.getStats()).localSegments, 0);
+	} finally {
+		inner.close();
+	}
+});
+
 test("节点模式：自己回应所有 /api，回源只写库不透传", async (t) => {
 	const { db, localApi } = createLocalStack({ BSB_DB_MODE: "fallback" });
 	const calls = [];

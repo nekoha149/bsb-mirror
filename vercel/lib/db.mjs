@@ -5,7 +5,9 @@
 import { createHash } from "node:crypto";
 import zlib from "node:zlib";
 
-export const SCHEMA_STATEMENTS = [
+// 建表与建索引必须分开：旧库可能缺少 sync_* 列，要先迁移再加索引，
+// 否则 CREATE INDEX ... (sync_state) 失败会把整个 ensureSchema 带崩。
+export const TABLE_STATEMENTS = [
 	`CREATE TABLE IF NOT EXISTS prefix_snapshots (
 		endpoint TEXT NOT NULL,
 		prefix TEXT NOT NULL,
@@ -37,9 +39,6 @@ export const SCHEMA_STATEMENTS = [
 		sync_error TEXT NOT NULL DEFAULT '',
 		sync_payload TEXT NOT NULL DEFAULT ''
 	)`,
-	`CREATE INDEX IF NOT EXISTS idx_local_segments_prefix ON local_segments(prefix)`,
-	`CREATE INDEX IF NOT EXISTS idx_local_segments_video ON local_segments(video_id)`,
-	`CREATE INDEX IF NOT EXISTS idx_local_segments_sync ON local_segments(sync_state, time_submitted)`,
 	`CREATE TABLE IF NOT EXISTS local_votes (
 		uuid TEXT PRIMARY KEY,
 		delta INTEGER NOT NULL DEFAULT 0,
@@ -63,6 +62,14 @@ export const SCHEMA_STATEMENTS = [
 		value TEXT NOT NULL
 	)`,
 ];
+
+export const INDEX_STATEMENTS = [
+	`CREATE INDEX IF NOT EXISTS idx_local_segments_prefix ON local_segments(prefix)`,
+	`CREATE INDEX IF NOT EXISTS idx_local_segments_video ON local_segments(video_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_local_segments_sync ON local_segments(sync_state, time_submitted)`,
+];
+
+export const SCHEMA_STATEMENTS = [...TABLE_STATEMENTS, ...INDEX_STATEMENTS];
 
 // 旧库升级：local_segments / local_votes 加同步状态列。
 // 默认值 'local' 表示这一行没有同步记录（老数据或纯本地节点），读取时照旧叠加。
@@ -154,10 +161,42 @@ export function createMirrorDb(driver, options = {}) {
 	const now = options.now || (() => Date.now());
 	let schemaReady = null;
 
+	async function addMissingColumns(statements) {
+		if (statements.length === 0) return 0;
+		try {
+			await driver.batchRun(statements);
+			return statements.length;
+		} catch {
+			// 多实例并发升级或驱动不支持多语句时，逐条执行并忽略“列已存在”
+			let added = 0;
+			for (const statement of statements) {
+				try {
+					await driver.run(statement.sql);
+					added += 1;
+				} catch (err) {
+					const message = String(err?.message || "");
+					if (/duplicate column name|already exists/i.test(message)) continue;
+					throw err;
+				}
+			}
+			return added;
+		}
+	}
+
 	async function migrateColumns() {
-		const tableInfos = await driver.batchAll(
-			MIGRATION_TABLES.map((table) => ({ sql: `PRAGMA table_info(${table})` })),
-		);
+		let tableInfos;
+		try {
+			tableInfos = await driver.batchAll(
+				MIGRATION_TABLES.map((table) => ({ sql: `PRAGMA table_info(${table})` })),
+			);
+		} catch {
+			// 某些 libSQL/Turso 版本不给跑 PRAGMA：直接盲加，重复列会被忽略
+			return addMissingColumns(
+				MIGRATION_COLUMNS.map(([table, column, definition]) => ({
+					sql: `ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`,
+				})),
+			);
+		}
 		const existing = new Map();
 		MIGRATION_TABLES.forEach((table, index) => {
 			const rows = tableInfos[index] || [];
@@ -168,15 +207,15 @@ export function createMirrorDb(driver, options = {}) {
 			if (existing.get(table)?.has(column)) continue;
 			missing.push({ sql: `ALTER TABLE ${table} ADD COLUMN ${column} ${definition}` });
 		}
-		if (missing.length > 0) await driver.batchRun(missing);
-		return missing.length;
+		return addMissingColumns(missing);
 	}
 
 	function ensureSchema() {
 		if (!schemaReady) {
 			schemaReady = driver
-				.batchRun(SCHEMA_STATEMENTS.map((sql) => ({ sql })))
+				.batchRun(TABLE_STATEMENTS.map((sql) => ({ sql })))
 				.then(() => migrateColumns())
+				.then(() => driver.batchRun(INDEX_STATEMENTS.map((sql) => ({ sql }))))
 				.catch((err) => {
 					schemaReady = null;
 					throw err;
