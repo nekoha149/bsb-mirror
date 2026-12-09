@@ -344,10 +344,33 @@ function buildClientResponse(
 	});
 }
 
+function scheduleBackground(task, waitUntil) {
+	if (!task) return;
+	const promise = Promise.resolve(task).catch(() => {});
+	if (typeof waitUntil === "function") {
+		try {
+			waitUntil(promise);
+			return;
+		} catch {
+			// ignore, fall back to fire-and-forget
+		}
+	}
+	void promise;
+}
+
+async function tryLocal(localApi, payload) {
+	try {
+		return (await localApi.handle(payload)) || null;
+	} catch {
+		return null;
+	}
+}
+
 export async function handleBsbRequest(context) {
 	const { request, env } = context;
 	const url = new URL(request.url);
 	const method = request.method.toUpperCase();
+	const localApi = context.localApi || null;
 
 	if (method === "OPTIONS") {
 		return new Response(null, {
@@ -410,7 +433,8 @@ export async function handleBsbRequest(context) {
 						{
 							service: "BSB Edge Mirror Proxy",
 							host: url.hostname,
-							configured: upstreams.length > 0,
+							configured: upstreams.length > 0 || Boolean(localApi),
+							storage: localApi && localApi.describe ? localApi.describe() : null,
 							upstreams,
 							...(upstreams.length === 0
 								? {
@@ -438,7 +462,8 @@ export async function handleBsbRequest(context) {
 			service: "BSB Edge Mirror Proxy",
 			host: url.hostname,
 			mode,
-			configured: upstreams.length > 0,
+			configured: upstreams.length > 0 || Boolean(localApi),
+			storage: localApi && localApi.describe ? localApi.describe() : null,
 			upstreams,
 			hasIndependentVps: Boolean(vpsOrigin),
 			endpoints: {
@@ -464,8 +489,35 @@ export async function handleBsbRequest(context) {
 	const cacheable = isCacheableRead(method, url.pathname);
 	const skipCache = hasSkipCacheHeader(request);
 	const upstreams = resolveUpstreams(env, method, cacheable);
+	const body =
+		method === "GET" || method === "HEAD" ? null : await request.arrayBuffer();
+
+	if (localApi) {
+		const early = await tryLocal(localApi, {
+			request,
+			url,
+			method,
+			body,
+			cacheable,
+			skipCache,
+			phase: "pre",
+		});
+		if (early) return early;
+	}
 
 	if (upstreams.length === 0) {
+		if (localApi) {
+			const local = await tryLocal(localApi, {
+				request,
+				url,
+				method,
+				body,
+				cacheable,
+				skipCache,
+				phase: "no-upstream",
+			});
+			if (local) return local;
+		}
 		return new Response(
 			JSON.stringify({
 				ok: false,
@@ -516,8 +568,6 @@ export async function handleBsbRequest(context) {
 
 	const timeoutMs = getUpstreamTimeoutMs(env, cacheable, upstreams.length);
 	const upstreamHeaders = buildUpstreamHeaders(request);
-	const body =
-		method === "GET" || method === "HEAD" ? null : await request.arrayBuffer();
 
 	let lastError = null;
 	for (let i = 0; i < upstreams.length; i++) {
@@ -534,6 +584,26 @@ export async function handleBsbRequest(context) {
 				timeoutMs,
 			);
 			if (res.status < 500 || isLast) {
+				if (isLast && res.status >= 500 && localApi) {
+					// 上游 5xx 时优先用本地持久层兜底，而不是把错误透传给客户端
+					lastError = new Error(`Upstream ${label} returned HTTP ${res.status}`);
+					break;
+				}
+				if (localApi?.cacheUpstreamResponse && cacheable && res.status === 200) {
+					try {
+						scheduleBackground(
+							localApi.cacheUpstreamResponse({
+								url,
+								method,
+								response: res.clone(),
+								cacheable,
+							}),
+							context.waitUntil,
+						);
+					} catch {
+						// 缓存写入失败不影响回源响应
+					}
+				}
 				const response = buildClientResponse(res, {
 					method,
 					cacheable,
@@ -563,6 +633,19 @@ export async function handleBsbRequest(context) {
 		} catch (err) {
 			lastError = err;
 		}
+	}
+
+	if (localApi) {
+		const local = await tryLocal(localApi, {
+			request,
+			url,
+			method,
+			body,
+			cacheable,
+			skipCache,
+			phase: "upstream-failed",
+		});
+		if (local) return local;
 	}
 
 	return new Response(
