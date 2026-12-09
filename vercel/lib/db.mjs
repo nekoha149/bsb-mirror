@@ -220,6 +220,25 @@ export function createMirrorDb(driver, options = {}) {
 		);
 	}
 
+	async function getLocalSegmentsByUuids(uuids) {
+		const unique = [...new Set((uuids || []).filter(Boolean))];
+		if (unique.length === 0) return [];
+		await ensureSchema();
+		const rows = [];
+		const chunkSize = 200;
+		for (let i = 0; i < unique.length; i += chunkSize) {
+			const chunk = unique.slice(i, i + chunkSize);
+			const placeholders = chunk.map(() => "?").join(",");
+			rows.push(
+				...(await driver.all(
+					`SELECT ${LOCAL_SEGMENT_COLUMNS} FROM local_segments WHERE uuid IN (${placeholders})`,
+					chunk,
+				)),
+			);
+		}
+		return rows;
+	}
+
 	async function insertLocalSegment(segment) {
 		await ensureSchema();
 		const timestamp = segment.timeSubmitted ?? now();
@@ -371,6 +390,7 @@ export function createMirrorDb(driver, options = {}) {
 		putPrefixSnapshot,
 		touchPrefixSnapshot,
 		getLocalSegmentsByVideo,
+		getLocalSegmentsByUuids,
 		insertLocalSegment,
 		getVoteDelta,
 		applyLocalVote,

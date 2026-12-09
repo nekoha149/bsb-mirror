@@ -1,6 +1,9 @@
-// Vercel 侧的“本地服务层”：在共享代理的基础上，用 Turso 提供可持久化的读服务与写入兜底。
-// 语义对齐 vps/server.mjs 的 skipSegments / vote 路径，但保持异步（每次查询都是 HTTP roundtrip）。
+// Vercel 侧的“节点”实现：所有 /api/* 由本层自己回应，Turso 是唯一的存储。
+// 上游只作为数据来源（按需回源一个 prefix 并缓存），绝不再把上游响应原样转发给客户端。
+// 唯一的例外是显式声明的写入中继（提交/投票必须到达权威服务器），
+// 以及用 BSB_RELAY_PATHS 显式开启的元数据端点。
 
+import { resolveUpstreams } from "../../functions/_proxy.js";
 import {
 	createMirrorDb,
 	normalizeStrongEtag,
@@ -12,6 +15,22 @@ import { createTursoDriver } from "./turso.mjs";
 
 const PREFIX_PATTERN = /^[0-9a-f]{4,32}$/i;
 const SNAPSHOT_ENDPOINT = "skipSegments";
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 5000;
+
+export const SUPPORTED_ENDPOINTS = [
+	"/",
+	"/mirror",
+	"/api/capabilities",
+	"/api/status",
+	"/api/ready",
+	"/api/servers",
+	"/api/servers.json",
+	"/api/skipSegments",
+	"/api/skipSegments/:hashPrefix",
+	"/api/segmentInfo",
+	"/api/voteOnSponsorTime",
+	"/api/viewedVideoSponsorTime",
+];
 
 export function corsHeaders(extra = {}) {
 	return {
@@ -25,8 +44,7 @@ export function corsHeaders(extra = {}) {
 }
 
 function jsonResponse(payload, { status = 200, method = "GET", headers = {} } = {}) {
-	const body = method === "HEAD" ? null : JSON.stringify(payload);
-	return new Response(body, {
+	return new Response(method === "HEAD" ? null : JSON.stringify(payload), {
 		status,
 		headers: {
 			"Content-Type": "application/json; charset=utf-8",
@@ -73,14 +91,10 @@ function generateSegmentUuid() {
 	return `${hex}0`;
 }
 
-function normalizeVideoID(value) {
-	return String(value ?? "").trim();
-}
-
 function prefixFromPath(pathname) {
 	if (pathname === "/api/skipSegments") return null;
-	const prefix = pathname.slice("/api/skipSegments/".length);
-	return prefix;
+	if (!pathname.startsWith("/api/skipSegments/")) return null;
+	return pathname.slice("/api/skipSegments/".length);
 }
 
 export function mergeAndFilterSegments({
@@ -156,23 +170,87 @@ function collectUuids(output) {
 	return uuids;
 }
 
-export function createLocalApi({ db, env = {}, now = () => Date.now() }) {
+export function createLocalApi({
+	db,
+	env = {},
+	now = () => Date.now(),
+	fetchImpl,
+} = {}) {
 	const mode = String(env.BSB_DB_MODE || "fallback").toLowerCase();
 	const survivalWrites =
 		String(env.BSB_SURVIVAL_WRITES ?? "true").toLowerCase() !== "false";
-	const cacheUpstream =
-		String(env.BSB_DB_CACHE_UPSTREAM ?? "true").toLowerCase() !== "false";
 	const parsedMaxAge = Number(env.BSB_DB_MAX_AGE_SEC ?? 300);
 	const maxAgeMs =
 		Number.isFinite(parsedMaxAge) && parsedMaxAge > 0 ? parsedMaxAge * 1000 : 300_000;
+	const parsedTimeout = Number(env.BSB_UPSTREAM_TIMEOUT_MS ?? DEFAULT_UPSTREAM_TIMEOUT_MS);
+	const upstreamTimeoutMs =
+		Number.isFinite(parsedTimeout) && parsedTimeout > 0
+			? parsedTimeout
+			: DEFAULT_UPSTREAM_TIMEOUT_MS;
+	const relayPaths = String(env.BSB_RELAY_PATHS ?? "")
+		.split(",")
+		.map((item) => item.trim())
+		.filter(Boolean);
 
 	function describe() {
 		return {
 			mode,
+			storage: "turso",
 			survivalWrites,
-			cacheUpstream,
 			maxAgeSec: Math.round(maxAgeMs / 1000),
+			upstreamTimeoutMs,
+			relayPaths,
 		};
+	}
+
+	// fetch 在调用时解析，方便注入与测试
+	function resolveFetch() {
+		const fn = fetchImpl || globalThis.fetch;
+		if (typeof fn !== "function") throw new Error("fetch_unavailable");
+		return fn;
+	}
+
+	async function fetchUpstream(url, init = {}) {
+		const controller =
+			typeof AbortController === "function" ? new AbortController() : null;
+		const timer = controller
+			? setTimeout(() => controller.abort(), upstreamTimeoutMs)
+			: null;
+		try {
+			return await resolveFetch()(url, {
+				...init,
+				redirect: "manual",
+				...(controller ? { signal: controller.signal } : {}),
+			});
+		} finally {
+			if (timer !== null) clearTimeout(timer);
+		}
+	}
+
+	// 回源只做一件事：抓一个 prefix 的快照写进数据库，绝不把上游响应直接回给客户端
+	async function refreshPrefix(prefix4, scopedEnv) {
+		const upstreams = resolveUpstreams(scopedEnv, "GET", true);
+		for (const { origin } of upstreams) {
+			try {
+				const res = await fetchUpstream(`${origin}/api/skipSegments/${prefix4}`, {
+					headers: { accept: "application/json" },
+				});
+				if (!res.ok) continue;
+				const items = await res.json();
+				if (!Array.isArray(items)) continue;
+				await db.putPrefixSnapshot(
+					SNAPSHOT_ENDPOINT,
+					prefix4,
+					items,
+					normalizeStrongEtag(res.headers.get("etag")),
+					now(),
+				);
+				return true;
+			} catch {
+				continue;
+			}
+		}
+		return false;
 	}
 
 	function parseReadRequest(url, method) {
@@ -199,7 +277,7 @@ export function createLocalApi({ db, env = {}, now = () => Date.now() }) {
 			parsed.fullPrefix = prefixParam.toLowerCase();
 			parsed.prefix4 = parsed.fullPrefix.slice(0, 4);
 		} else {
-			parsed.exactVideoID = normalizeVideoID(url.searchParams.get("videoID"));
+			parsed.exactVideoID = String(url.searchParams.get("videoID") ?? "").trim();
 			if (!parsed.exactVideoID) {
 				return {
 					error: textResponse("videoID not specified", { status: 400, method }),
@@ -228,28 +306,30 @@ export function createLocalApi({ db, env = {}, now = () => Date.now() }) {
 		return { parsed };
 	}
 
-	async function readSkipSegments({ url, method, requireFresh }) {
+	async function readSkipSegments({ url, method, skipCache, scopedEnv }) {
 		const { parsed, error } = parseReadRequest(url, method);
 		if (error) return { error };
 
-		const { snapshot, localRows, revision } = await db.fetchPrefixContext(
-			SNAPSHOT_ENDPOINT,
-			parsed.prefix4,
-		);
-		const updatedAt = snapshot?.updatedAt || 0;
-		const fresh = Boolean(snapshot) && now() - updatedAt <= maxAgeMs;
+		let context = await db.fetchPrefixContext(SNAPSHOT_ENDPOINT, parsed.prefix4);
+		const updatedAt = context.snapshot?.updatedAt || 0;
+		const stale = !context.snapshot || now() - updatedAt > maxAgeMs;
 
-		if (requireFresh && !fresh) return {};
+		if (skipCache || stale) {
+			const refreshed = await refreshPrefix(parsed.prefix4, scopedEnv);
+			if (refreshed) {
+				context = await db.fetchPrefixContext(SNAPSHOT_ENDPOINT, parsed.prefix4);
+			}
+		}
 
 		const mergeArgs = {
-			snapshotItems: snapshot?.items || [],
+			snapshotItems: context.snapshot?.items || [],
 			prefix4: parsed.prefix4,
 			fullPrefix: parsed.fullPrefix,
 			exactVideoID: parsed.exactVideoID,
 			cid: parsed.cid,
 			categories: parsed.categories,
 			actionTypes: parsed.actionTypes,
-			localRows,
+			localRows: context.localRows,
 		};
 
 		let output = mergeAndFilterSegments(mergeArgs);
@@ -269,23 +349,16 @@ export function createLocalApi({ db, env = {}, now = () => Date.now() }) {
 		if (parsed.prefixParam !== null) {
 			return {
 				output,
-				etag: `"mirror-skipSegments;${parsed.prefix4};${updatedAt};${revision}"`,
+				etag: `"mirror-skipSegments;${parsed.prefix4};${context.snapshot?.updatedAt || 0};${context.revision}"`,
 				cacheControl,
 			};
 		}
 		return { segments: output[0]?.segments || [], cacheControl };
 	}
 
-	async function serveReads({ url, method, request, skipCache, requireFresh }) {
-		if (
-			url.pathname !== "/api/skipSegments" &&
-			!url.pathname.startsWith("/api/skipSegments/")
-		) {
-			return null;
-		}
-		const result = await readSkipSegments({ url, method, requireFresh });
-		if (!result || result.error) return result?.error || null;
-		if (result.output === undefined && result.segments === undefined) return null;
+	async function serveSkipSegments({ url, method, request, skipCache, scopedEnv }) {
+		const result = await readSkipSegments({ url, method, skipCache, scopedEnv });
+		if (result.error) return result.error;
 
 		if (result.etag) {
 			if (!skipCache && request.headers.get("if-none-match") === result.etag) {
@@ -317,12 +390,48 @@ export function createLocalApi({ db, env = {}, now = () => Date.now() }) {
 		});
 	}
 
-	async function handleSubmit({ url, method, body }) {
-		if (url.pathname !== "/api/skipSegments") return null;
+	async function relayWrite({ request, url, method, body, scopedEnv }) {
+		const upstreams = resolveUpstreams(scopedEnv, method, false);
+		const authorization = request.headers.get("authorization");
+		for (const { origin } of upstreams) {
+			try {
+				const res = await fetchUpstream(`${origin}${url.pathname}${url.search}`, {
+					method,
+					body,
+					headers: {
+						"content-type":
+							request.headers.get("content-type") || "application/json",
+						accept: "application/json",
+						...(authorization ? { authorization } : {}),
+					},
+				});
+				if (res.status < 500) return res;
+			} catch {
+				continue;
+			}
+		}
+		return null;
+	}
+
+	async function handleSubmit({ request, url, method, body, scopedEnv }) {
+		const relayed = await relayWrite({ request, url, method, body, scopedEnv });
+		if (relayed) {
+			const text = await relayed.text();
+			return new Response(text, {
+				status: relayed.status,
+				headers: {
+					"Content-Type":
+						relayed.headers.get("content-type") || "application/json; charset=utf-8",
+					"Cache-Control": "no-store",
+					...corsHeaders({ "X-BSB-Data-Source": "upstream-relay" }),
+				},
+			});
+		}
+
 		if (!survivalWrites) {
 			return jsonResponse(
 				{ ok: false, error: "mirror_read_only_offline" },
-				{ status: 503, method },
+				{ status: 503, method, headers: { "Cache-Control": "no-store" } },
 			);
 		}
 
@@ -335,9 +444,9 @@ export function createLocalApi({ db, env = {}, now = () => Date.now() }) {
 			}
 		}
 
-		const videoID = normalizeVideoID(
-			parsed.videoID || url.searchParams.get("videoID"),
-		);
+		const videoID = String(
+			parsed.videoID || url.searchParams.get("videoID") || "",
+		).trim();
 		const cid = String(parsed.cid || url.searchParams.get("cid") || "");
 		const userID = String(parsed.userID || url.searchParams.get("userID") || "");
 		const videoDuration =
@@ -417,18 +526,25 @@ export function createLocalApi({ db, env = {}, now = () => Date.now() }) {
 		});
 	}
 
-	async function handleVote({ url, method, body }) {
-		if (url.pathname === "/api/viewedVideoSponsorTime") {
-			return textResponse("OK", {
-				method,
-				headers: { "Cache-Control": "no-store", "X-BSB-Data-Source": "local-db" },
+	async function handleVote({ request, url, method, body, scopedEnv }) {
+		const relayed = await relayWrite({ request, url, method, body, scopedEnv });
+		if (relayed) {
+			const text = await relayed.text();
+			return new Response(text, {
+				status: relayed.status,
+				headers: {
+					"Content-Type":
+						relayed.headers.get("content-type") || "text/plain; charset=utf-8",
+					"Cache-Control": "no-store",
+					...corsHeaders({ "X-BSB-Data-Source": "upstream-relay" }),
+				},
 			});
 		}
-		if (url.pathname !== "/api/voteOnSponsorTime") return null;
+
 		if (!survivalWrites) {
 			return jsonResponse(
 				{ ok: false, error: "mirror_read_only_offline" },
-				{ status: 503, method },
+				{ status: 503, method, headers: { "Cache-Control": "no-store" } },
 			);
 		}
 
@@ -452,71 +568,190 @@ export function createLocalApi({ db, env = {}, now = () => Date.now() }) {
 		});
 	}
 
-	async function handle({ request, url, method, body, cacheable, skipCache, phase }) {
-		const isRead = method === "GET" || method === "HEAD";
-
-		if (isRead) {
-			if (!cacheable) return null;
-			if (phase === "pre") {
-				// local-first 才会在上游之前响应，且只回应仍在有效期内的快照
-				if (mode !== "local-first") return null;
-				return serveReads({
-					url,
-					method,
-					request,
-					skipCache,
-					requireFresh: true,
-				});
+	async function handleSegmentInfo({ url, method }) {
+		let uuids = [];
+		try {
+			if (url.searchParams.has("UUIDs")) {
+				uuids = JSON.parse(url.searchParams.get("UUIDs"));
+			} else {
+				uuids = url.searchParams.getAll("UUID");
 			}
-			if (phase === "no-upstream" || phase === "upstream-failed") {
-				return serveReads({ url, method, request, skipCache, requireFresh: false });
-			}
-			return null;
+		} catch {
+			return textResponse("Invalid UUIDs parameter.", { status: 400, method });
 		}
-
-		if (phase !== "no-upstream" && phase !== "upstream-failed") return null;
-		if (url.pathname === "/api/skipSegments") {
-			return handleSubmit({ url, method, body });
+		if (!Array.isArray(uuids) || uuids.length === 0) {
+			return jsonResponse([], {
+				method,
+				headers: { "Cache-Control": "no-store", "X-BSB-Data-Source": "local-db" },
+			});
 		}
-		if (
-			url.pathname === "/api/voteOnSponsorTime" ||
-			url.pathname === "/api/viewedVideoSponsorTime"
-		) {
-			return handleVote({ url, method, body });
-		}
-		return null;
+		const rows = await db.getLocalSegmentsByUuids(uuids);
+		const payload = rows.map((row) => ({
+			videoID: row.video_id,
+			cid: row.cid,
+			startTime: Number(row.start_time),
+			endTime: Number(row.end_time),
+			votes: Number(row.votes) || 0,
+			locked: Number(row.locked) || 0,
+			UUID: row.uuid,
+			userID: row.user_id,
+			timeSubmitted: Number(row.time_submitted),
+			category: row.category,
+			actionType: row.action_type,
+			videoDuration: Number(row.video_duration) || 0,
+			description: row.description,
+		}));
+		return jsonResponse(payload, {
+			method,
+			headers: { "Cache-Control": "no-store", "X-BSB-Data-Source": "local-db" },
+		});
 	}
 
-	async function cacheUpstreamResponse({ url, method, response, cacheable }) {
-		if (!cacheUpstream || !cacheable) return;
-		if (method !== "GET") return;
-		if (!response || response.status !== 200) return;
-		const prefixParam = prefixFromPath(url.pathname);
-		if (!prefixParam || !PREFIX_PATTERN.test(prefixParam)) return;
-		const prefix4 = prefixParam.toLowerCase().slice(0, 4);
-		const contentType = response.headers.get("content-type") || "";
-		if (!contentType.includes("json")) return;
-		try {
-			const items = await response.clone().json();
-			if (!Array.isArray(items)) return;
-			await db.putPrefixSnapshot(
-				SNAPSHOT_ENDPOINT,
-				prefix4,
-				items,
-				normalizeStrongEtag(response.headers.get("etag")),
-				now(),
-			);
-		} catch {
-			// 缓存失败不影响主流程
+	function isRelayed(pathname) {
+		return relayPaths.some(
+			(prefix) => pathname === prefix || pathname.startsWith(prefix),
+		);
+	}
+
+	async function relayMetadata({ url, method, scopedEnv }) {
+		const upstreams = resolveUpstreams(scopedEnv, method, false);
+		let lastError = null;
+		for (const { origin } of upstreams) {
+			try {
+				const res = await fetchUpstream(`${origin}${url.pathname}${url.search}`, {
+					method,
+					headers: { accept: "application/json" },
+				});
+				if (res.status >= 500) {
+					lastError = new Error(`upstream ${res.status}`);
+					continue;
+				}
+				const text = method === "HEAD" ? null : await res.text();
+				return new Response(text, {
+					status: res.status,
+					headers: {
+						"Content-Type":
+							res.headers.get("content-type") || "application/json; charset=utf-8",
+						"Cache-Control": "no-store",
+						...corsHeaders({ "X-BSB-Data-Source": "upstream-relay" }),
+					},
+				});
+			} catch (err) {
+				lastError = err;
+				continue;
+			}
 		}
+		return jsonResponse(
+			{
+				ok: false,
+				error: "upstream_unavailable",
+				detail: lastError instanceof Error ? lastError.message : "unknown_error",
+			},
+			{
+				status: 502,
+				method,
+				headers: { "Cache-Control": "no-store" },
+			},
+		);
+	}
+
+	function deny(pathname, method) {
+		return jsonResponse(
+			{
+				ok: false,
+				error: "endpoint_not_implemented",
+				endpoint: pathname,
+				role: "mirror",
+				detail:
+					"本节点只回应自己实现的端点，不透传上游 API。需要转发请用 BSB_RELAY_PATHS 显式声明。",
+				supported: SUPPORTED_ENDPOINTS,
+				...(relayPaths.length > 0 ? { relayPaths } : {}),
+			},
+			{
+				status: 501,
+				method,
+				headers: { "Cache-Control": "no-store", "X-BSB-Data-Source": "mirror-local" },
+			},
+		);
+	}
+
+	async function ownApi({ request, url, method, body, skipCache, env: callEnv }) {
+		const isRead = method === "GET" || method === "HEAD";
+		const pathname = url.pathname;
+		// 上游链按请求级 env 解析，方便部署后热改变量
+		const scopedEnv = callEnv || env;
+
+		if (pathname === "/api/ready") {
+			let dbOk = false;
+			try {
+				dbOk = await db.ping();
+			} catch {
+				dbOk = false;
+			}
+			return jsonResponse(
+				{ ok: dbOk, ready: dbOk, role: "mirror", storage: describe() },
+				{
+					status: dbOk ? 200 : 503,
+					method,
+					headers: { "Cache-Control": "no-store" },
+				},
+			);
+		}
+
+		if (pathname === "/api/skipSegments" || prefixFromPath(pathname) !== null) {
+			if (isRead) {
+				return serveSkipSegments({ url, method, request, skipCache, scopedEnv });
+			}
+			if (pathname === "/api/skipSegments" && method === "POST") {
+				return handleSubmit({ request, url, method, body, scopedEnv });
+			}
+			return deny(pathname, method);
+		}
+
+		if (pathname === "/api/segmentInfo" && isRead) {
+			return handleSegmentInfo({ url, method });
+		}
+
+		if (pathname === "/api/voteOnSponsorTime") {
+			if (method === "GET" || method === "POST") {
+				return handleVote({ request, url, method, body, scopedEnv });
+			}
+			return deny(pathname, method);
+		}
+
+		if (pathname === "/api/viewedVideoSponsorTime") {
+			const relayed = await relayWrite({ request, url, method, body, scopedEnv });
+			if (relayed) {
+				await relayed.text();
+				return textResponse("OK", {
+					method,
+					headers: { "Cache-Control": "no-store", "X-BSB-Data-Source": "upstream-relay" },
+				});
+			}
+			return textResponse("OK", {
+				method,
+				headers: { "Cache-Control": "no-store", "X-BSB-Data-Source": "local-db" },
+			});
+		}
+
+		if (isRelayed(pathname)) {
+			return relayMetadata({ url, method, scopedEnv });
+		}
+
+		return deny(pathname, method);
 	}
 
 	return {
+		ownsApi: true,
 		mode,
 		describe,
-		handle,
-		cacheUpstreamResponse,
+		ownApi,
 		db,
+		// 兼容共享代理的旧钩子：node 模式下只会走 ownApi
+		async handle(payload) {
+			if (payload.phase !== "own") return null;
+			return ownApi(payload);
+		},
 	};
 }
 
@@ -566,8 +801,14 @@ export function createLocalApiFromEnv(env = {}, deps = {}) {
 			url,
 			authToken,
 			fetchImpl: deps.fetchImpl || globalThis.fetch,
-			timeoutMs: Number(env.BSB_DB_TIMEOUT_MS) > 0 ? Number(env.BSB_DB_TIMEOUT_MS) : undefined,
+			timeoutMs:
+				Number(env.BSB_DB_TIMEOUT_MS) > 0 ? Number(env.BSB_DB_TIMEOUT_MS) : undefined,
 		});
 	const db = deps.db || createMirrorDb(driver, { now: deps.now });
-	return createLocalApi({ db, env, now: deps.now });
+	return createLocalApi({
+		db,
+		env,
+		now: deps.now,
+		fetchImpl: deps.upstreamFetch,
+	});
 }

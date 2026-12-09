@@ -1,16 +1,16 @@
-# Vercel 代理 + Turso 持久层
+# Vercel 镜像节点（Turso 持久层）
 
-复用 `../functions/_proxy.js` 的代理逻辑（上游切换、读写转发、CORS、ETag 与缓存策略），并可选地接入 **Turso（libSQL）** 作为持久层：缓存回源结果、上游全挂时接管读请求、写入与投票可直接落库。
+这不是代理。`/api/*` 的每一个响应都由本节点自己产生，数据来自 **Turso（libSQL）**；上游只作为**数据来源**（按需回一个 prefix 写进库），不会把上游响应原样回给客户端。未实现的端点直接 `501 endpoint_not_implemented`，绝不透传。
 
-不接数据库时行为与原版完全一致：纯代理，不内置默认 API 上游。
+不配置 `TURSO_DATABASE_URL` 时，数据端点返回 `503 storage_not_configured`——宁可明确报错，也不悄悄退化成透传代理。
 
 ## 部署
 
 1. 在 Vercel 导入本仓库，将 **Root Directory** 设为 `vercel`，**Framework Preset** 设为 `Other`。
 2. 开启 **Include source files outside of the Root Directory in the Build Step**，让入口可以导入 `functions/_proxy.js`。
 3. 使用 `vercel.json` 的配置，**不需要安装依赖或执行构建**（Turso 走 `fetch` 直连 SQL-over-HTTP，没有 npm 依赖）。
-4. 在 **Settings → Environment Variables** 设置至少一个上游，例如 `BSB_PRIMARY_ORIGIN=https://your-upstream.example.com`，然后重新部署。
-5. 需要持久化时，再加上 `TURSO_DATABASE_URL` 与 `TURSO_AUTH_TOKEN`，并选择 `BSB_DB_MODE`。
+4. 在 **Settings → Environment Variables** 设置 `TURSO_DATABASE_URL`、`TURSO_AUTH_TOKEN`（必需），以及至少一个上游作为数据来源（`BSB_PRIMARY_ORIGIN` 或 `BSB_UPSTREAMS`）。
+5. `vercel.json` 已把 region 固定为 `hnd1`；如果库不在东京，两边都要改。
 
 > Function 的 region 要和 Turso 数据库的 region 对齐，否则每次查询都要跨洋往返。
 
@@ -33,15 +33,15 @@
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `TURSO_DATABASE_URL` | `""` | `libsql://xxx.turso.io`（也接受 `https://`）；留空即纯代理 |
+| `TURSO_DATABASE_URL` | `""` | `libsql://xxx.turso.io`（也接受 `https://`）；留空则拒绝数据端点 |
 | `TURSO_AUTH_TOKEN` | `""` | `turso db tokens create <db>` 生成的 DB token |
+| `BSB_DB_MODE` | `fallback` | `off` 关闭持久层（数据端点将返回 503）；其余取值行为一致 |
+| `BSB_DB_MAX_AGE_SEC` | `300` | 快照超过这个时间才回源刷新 |
+| `BSB_DB_TIMEOUT_MS` | `8000` | 数据库请求超时 |
+| `BSB_SURVIVAL_WRITES` | `true` | 上游不可用时是否允许本地提交与投票落库 |
+| `BSB_RELAY_PATHS` | `""` | 逗号分隔的端点前缀；只有列在这里的端点才允许中继上游（默认全部拒绝） |
 
 变量名是包容的：`TURSO_DB_URL` / `LIBSQL_URL` / `TURSO_DB_AUTH_TOKEN` 等别名同样可用，并且会退一步匹配任何以 `_TURSO_DATABASE_URL` / `_TURSO_AUTH_TOKEN` 结尾的键——这样 Vercel Marketplace 按连接名加前缀注入时（例如 `BSB_TURSO_DATABASE_URL`）无需改名。
-| `BSB_DB_MODE` | `fallback` | `off` 关闭持久层 / `fallback` 上游优先、失败才用库 / `local-first` 有效快照优先 |
-| `BSB_DB_MAX_AGE_SEC` | `300` | `local-first` 下快照可直接命中的有效期 |
-| `BSB_DB_CACHE_UPSTREAM` | `true` | 回源成功后是否把 prefix 快照写入数据库 |
-| `BSB_DB_TIMEOUT_MS` | `8000` | 数据库请求超时 |
-| `BSB_SURVIVAL_WRITES` | `true` | 上游不可用时是否允许本地提交与投票 |
 
 ## 环境变量怎么进线上
 
@@ -71,13 +71,26 @@ printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
 
 一次性部署（不写入项目环境变量，只给这次部署）：`vercel -e BSB_PRIMARY_ORIGIN=https://x.example`。
 
+## 端点
+
+| 端点 | 行为 |
+| --- | --- |
+| `/`、`/mirror` | 节点自述，`role: "mirror"`，含上游链与存储摘要 |
+| `/api/capabilities`、`/api/status`、`/api/ready` | 自己产生，不透露上游身份 |
+| `/api/servers`、`/api/servers.json` | 从公开 server_list 聚合，不碰上游 |
+| `/api/skipSegments`、`/api/skipSegments/:hashPrefix` | 读本地库；快照过期才回源一个 prefix 写库 |
+| `/api/segmentInfo` | 读本地 `local_segments` |
+| `POST /api/skipSegments` | 先中继给权威上游；上游挂了才落本地库（`BSB_SURVIVAL_WRITES`） |
+| `/api/voteOnSponsorTime`、`/api/viewedVideoSponsorTime` | 同上，中继优先、本地兜底 |
+| 其他 `/api/*` | `501 endpoint_not_implemented`，除非在 `BSB_RELAY_PATHS` 里显式声明 |
+
 ## 行为
 
-- **`fallback`（默认）**：先走上游；全部上游 5xx / 超时后，用数据库里的 prefix 快照回应。上游返回 5xx 时不再把错误透传给客户端。
-- **`local-first`**：`BSB_DB_MAX_AGE_SEC` 内的快照直接回应，未命中再回源，并把结果写回数据库。
-- **写入**：上游可用时写请求照常转发；全挂时 `POST /api/skipSegments`、`/api/voteOnSponsorTime` 落到 `local_segments` / `local_votes`，随后读请求会把本地分段与快照合并（票数实时叠加）。
-- **ETag**：本地响应用 `"mirror-skipSegments;{prefix4};{updatedAt};{localRevision}"`，支持 `If-None-Match` → `304`；`X-SKIP-CACHE: 1` 时强制 `no-store`。
-- **`/api/capabilities` 与 `/api/status` 由代理自己回应**，`role` 固定为 `mirror`。这两个端点不再透传给上游，否则上游会把自己的 `role: "primary"`、`postgresStats` 等身份信息冒充成你的节点。`/mirror` 也带 `role: "mirror"`。
+- **读**：只从 Turso 出数据，`ETag` 为 `"mirror-skipSegments;{prefix4};{updatedAt};{localRevision}"`，支持 `If-None-Match` → `304`；`X-SKIP-CACHE: 1` 强制回源刷新并 `no-store`。
+- **回源**：仅在快照缺失或超过 `BSB_DB_MAX_AGE_SEC` 时，向 `BSB_UPSTREAMS` 请求 `/api/skipSegments/<prefix4>`，把结果写进 `prefix_snapshots` 后**由本地重新组装响应**。上游的 body、状态码、`Content-Type` 都不会被原样转发。
+- **写**：提交与投票必须到达权威服务器，所以先中继（保留 `Authorization`）；上游不可用且允许 `BSB_SURVIVAL_WRITES` 时落 `local_segments` / `local_votes`，读请求会把票数增量叠加、过滤 `votes <= -2`。
+- **中继白名单**：`BSB_RELAY_PATHS=/api/update,/api/overview` 这类显式声明才会中继，响应仍由本节点重新包装（`Cache-Control: no-store`、`X-BSB-Data-Source: upstream-relay`）。
+- 上游的 `role: "primary"`、`postgresStats`、`commit` 等身份信息一律不外露。
 - 响应仍带 `X-BSB-Mirror: bsb-vercel-mirror` 与 `X-BSB-Data-Source`（`upstream-*` 或 `local-db`），并把 `Cache-Control` 同步到 `Vercel-CDN-Cache-Control`。
 
 路由只挂载 `/`、`/mirror`、`/mirror/` 与 `/api/*`，不拦截 `/.well-known/`。

@@ -25,8 +25,8 @@
    * **上游同步模式**：填入自訂的 `UPSTREAM_PRIMARY` 後預設採 **按需回源 + 本地 SQLite 持久快取 + 背景 SWR（強 ETag `304`）**（`SYNC_MODE=on-demand`），**不會**週期性掃描 65,536 個前綴造成上游負擔；主站連不上時自動改由本地 SQLite 接手查詢。如需全庫預熱或定期同步，建議使用 `bsb-mirrorctl import` 匯入 `database.zip`，或設定 `SYNC_DUMP_URL`（每次僅發 1 個條件 `304` 請求下載同步）。
 2. **EdgeOne 邊緣代理（`functions/`）**
    部署在 Tencent EdgeOne Makers，負責邊緣快取（Cache API 顯式寫入，預設 20 分鐘、`stale-if-error=86400`）與多上游故障切換。未填任何上游環境變數時，`/api/*` 會直接回傳 `503 upstream_not_configured`。
-3. **Vercel 代理（`vercel/`）**
-   使用 Vercel Node.js Function，复用 `functions/_proxy.js` 的代理与上游逻辑，并将缓存策略提供给 Vercel CDN。可选择性接入 **Turso（libSQL）** 作为持久层：缓存回源快照、上游全挂时接管读请求、写入与投票直接落库；不配置数据库时保持纯代理行为。零 npm 依赖（Turso 走 SQL-over-HTTP）。部署设置、环境变量与平台限制见 [`vercel/README.md`](vercel/README.md)。
+3. **Vercel 镜像节点（`vercel/`）**
+   独立的镜像节点而非代理：`/api/*` 的每个响应都由它自己产生，数据存放在 **Turso（libSQL）**，上游只作为按需回源的数据来源；未实现的端点直接 `501`，不透传上游响应（提交/投票仍需中继给权威服务器）。零 npm 依赖（Turso 走 SQL-over-HTTP）。部署、环境变量与限制见 [`vercel/README.md`](vercel/README.md)。
 
 ```text
 Client / BiliFlashDrop
@@ -41,12 +41,12 @@ Client / BiliFlashDrop
   │             └─ 上游未設定或斷線時自動切回本地模式
   └──▶ [可選] BSB_FALLBACK_ORIGIN
 
-[可選] Vercel Proxy (vercel/, Node.js Function)
-  ├─ Vercel CDN 快取 + 多上游故障切換
-  ├─ 上游 5xx / 全部逾時 ──▶ Turso (libSQL) 持久層
-  │             ├─ prefix_snapshots：回源快照 gzip 快取
+[可選] Vercel 鏡像節點 (vercel/, Node.js Function)
+  ├─ /api/* 全部由節點自己回應，未實作的端點回 501
+  ├─ 讀取只從 Turso (libSQL) 出資料
+  │             ├─ prefix_snapshots：按需回源一個 prefix 後寫入
   │             └─ local_segments / local_votes：本地寫入與投票
-  └─ 未設定 TURSO_DATABASE_URL 時即為純代理
+  └─ 寫入（提交／投票）優先中繼給權威上游，上游離線才落庫
 ```
 
 ---

@@ -345,20 +345,6 @@ function buildClientResponse(
 	});
 }
 
-function scheduleBackground(task, waitUntil) {
-	if (!task) return;
-	const promise = Promise.resolve(task).catch(() => {});
-	if (typeof waitUntil === "function") {
-		try {
-			waitUntil(promise);
-			return;
-		} catch {
-			// ignore, fall back to fire-and-forget
-		}
-	}
-	void promise;
-}
-
 async function tryLocal(localApi, payload) {
 	try {
 		return (await localApi.handle(payload)) || null;
@@ -565,36 +551,62 @@ export async function handleBsbRequest(context) {
 
 	const cacheable = isCacheableRead(method, url.pathname);
 	const skipCache = hasSkipCacheHeader(request);
-	const upstreams = resolveUpstreams(env, method, cacheable);
-	const body =
-		method === "GET" || method === "HEAD" ? null : await request.arrayBuffer();
 
-	if (localApi) {
-		const early = await tryLocal(localApi, {
+	// 节点模式：/api/* 完全由本地层回应，上游只当数据源，绝不透传
+	if (localApi?.ownsApi && url.pathname.startsWith("/api/")) {
+		const body =
+			method === "GET" || method === "HEAD" ? null : await request.arrayBuffer();
+		const owned = await tryLocal(localApi, {
 			request,
 			url,
 			method,
 			body,
+			env,
 			cacheable,
 			skipCache,
-			phase: "pre",
+			phase: "own",
 		});
-		if (early) return early;
+		if (owned) return owned;
+		return new Response(
+			JSON.stringify({
+				ok: false,
+				error: "local_api_unavailable",
+				endpoint: url.pathname,
+			}),
+			{
+				status: 502,
+				headers: {
+					"Content-Type": "application/json; charset=utf-8",
+					"Cache-Control": "no-store",
+					...corsHeaders(),
+				},
+			},
+		);
 	}
 
+	// 声明为节点部署（如 Vercel）时，没有持久层就明确报错，而不是悄悄退化成透传代理
+	if (!localApi && context.requireLocalApi) {
+		return new Response(
+			JSON.stringify({
+				ok: false,
+				error: "storage_not_configured",
+				detail:
+					"Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN; this deployment runs as a mirror node, not a proxy.",
+			}),
+			{
+				status: 503,
+				headers: {
+					"Content-Type": "application/json; charset=utf-8",
+					"Cache-Control": "no-store",
+					...corsHeaders(),
+				},
+			},
+		);
+	}
+
+	const upstreams = resolveUpstreams(env, method, cacheable);
+
 	if (upstreams.length === 0) {
-		if (localApi) {
-			const local = await tryLocal(localApi, {
-				request,
-				url,
-				method,
-				body,
-				cacheable,
-				skipCache,
-				phase: "no-upstream",
-			});
-			if (local) return local;
-		}
 		return new Response(
 			JSON.stringify({
 				ok: false,
@@ -643,6 +655,8 @@ export async function handleBsbRequest(context) {
 		}
 	}
 
+	const body =
+		method === "GET" || method === "HEAD" ? null : await request.arrayBuffer();
 	const timeoutMs = getUpstreamTimeoutMs(env, cacheable, upstreams.length);
 	const upstreamHeaders = buildUpstreamHeaders(request);
 
@@ -661,26 +675,6 @@ export async function handleBsbRequest(context) {
 				timeoutMs,
 			);
 			if (res.status < 500 || isLast) {
-				if (isLast && res.status >= 500 && localApi) {
-					// 上游 5xx 时优先用本地持久层兜底，而不是把错误透传给客户端
-					lastError = new Error(`Upstream ${label} returned HTTP ${res.status}`);
-					break;
-				}
-				if (localApi?.cacheUpstreamResponse && cacheable && res.status === 200) {
-					try {
-						scheduleBackground(
-							localApi.cacheUpstreamResponse({
-								url,
-								method,
-								response: res.clone(),
-								cacheable,
-							}),
-							context.waitUntil,
-						);
-					} catch {
-						// 缓存写入失败不影响回源响应
-					}
-				}
 				const response = buildClientResponse(res, {
 					method,
 					cacheable,
@@ -710,19 +704,6 @@ export async function handleBsbRequest(context) {
 		} catch (err) {
 			lastError = err;
 		}
-	}
-
-	if (localApi) {
-		const local = await tryLocal(localApi, {
-			request,
-			url,
-			method,
-			body,
-			cacheable,
-			skipCache,
-			phase: "upstream-failed",
-		});
-		if (local) return local;
 	}
 
 	return new Response(

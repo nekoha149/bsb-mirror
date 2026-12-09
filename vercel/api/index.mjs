@@ -9,7 +9,7 @@ function resolveLocalApi(env) {
 		env.TURSO_DATABASE_URL || env.BSB_TURSO_DATABASE_URL || "",
 		env.BSB_DB_MODE || "fallback",
 		env.BSB_DB_MAX_AGE_SEC || "",
-		env.BSB_DB_CACHE_UPSTREAM || "",
+		env.BSB_RELAY_PATHS || "",
 		env.BSB_SURVIVAL_WRITES || "",
 		env.BSB_DB_TIMEOUT_MS || "",
 	].join("|");
@@ -31,7 +31,7 @@ export default {
 			request,
 			env,
 			localApi: resolveLocalApi(env),
-			waitUntil: context?.waitUntil,
+			requireLocalApi: true,
 		});
 		response.headers.set("X-BSB-Mirror", "bsb-vercel-mirror");
 		response.headers.set(

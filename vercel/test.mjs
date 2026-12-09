@@ -16,7 +16,7 @@ import {
 } from "./lib/turso.mjs";
 import { createSqliteDriver } from "./test/sqlite-driver.mjs";
 
-test("Vercel 入口与共享代理", async (t) => {
+test("Vercel 入口：节点模式，不配置持久层就明确报错", async (t) => {
 	const keys = Object.keys(process.env).filter((key) => key.startsWith("BSB_"));
 	const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 	for (const key of keys) delete process.env[key];
@@ -30,10 +30,10 @@ test("Vercel 入口与共享代理", async (t) => {
 	const request = (path, init) =>
 		handler.fetch(new Request(`https://mirror.example${path}`, init));
 
-	await t.test("未设置上游、状态与预检", async () => {
+	await t.test("没有 TURSO 变量时拒绝提供数据端点", async () => {
 		const res = await request("/api/skipSegments?videoID=test");
 		assert.equal(res.status, 503);
-		assert.equal((await res.json()).error, "upstream_not_configured");
+		assert.equal((await res.json()).error, "storage_not_configured");
 		assert.equal(res.headers.get("x-bsb-mirror"), "bsb-vercel-mirror");
 		assert.equal(res.headers.get("vercel-cdn-cache-control"), "no-store");
 		const info = await request("/mirror");
@@ -45,7 +45,7 @@ test("Vercel 入口与共享代理", async (t) => {
 		assert.equal(options.headers.get("access-control-allow-origin"), "*");
 	});
 
-	await t.test("capabilities 与 status 由镜像自己回应，不外泄上游的 primary 身份", async () => {
+	await t.test("capabilities 与 status 由节点自己回应，不外泄上游的 primary 身份", async () => {
 		const caps = await request("/api/capabilities");
 		assert.equal(caps.status, 200);
 		const body = await caps.json();
@@ -57,12 +57,25 @@ test("Vercel 入口与共享代理", async (t) => {
 		const status = await request("/api/status");
 		const statusBody = await status.json();
 		assert.equal(statusBody.role, "mirror");
-		// 上游的 /api/status 字段不应透传出来
 		assert.equal(statusBody.postgresStats, undefined);
 		assert.equal(statusBody.commit, undefined);
 		const mirror = await (await request("/mirror")).json();
 		assert.equal(mirror.role, "mirror");
 	});
+});
+
+test("共享代理（EdgeOne 路径）仍然转发上游", async (t) => {
+	const keys = Object.keys(process.env).filter((key) => key.startsWith("BSB_"));
+	const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+	t.after(() => {
+		for (const key of Object.keys(process.env)) {
+			if (key.startsWith("BSB_")) delete process.env[key];
+		}
+		Object.assign(process.env, saved);
+	});
+
+	const request = (path, init, env = process.env) =>
+		handleBsbRequest({ request: new Request(`https://mirror.example${path}`, init), env });
 
 	process.env.BSB_UPSTREAMS = "https://primary.example,https://fallback.example";
 	const calls = [];
@@ -81,10 +94,12 @@ test("Vercel 入口与共享代理", async (t) => {
 		assert.equal(res.status, 200);
 		assert.equal(await res.text(), "[]");
 		assert.equal(calls.length, 2);
-		assert.equal(calls[1].url, "https://fallback.example/api/skipSegments/abcd?categories=sponsor");
+		assert.equal(
+			calls[1].url,
+			"https://fallback.example/api/skipSegments/abcd?categories=sponsor",
+		);
 		assert.equal(res.headers.get("etag"), '"test"');
 		assert.equal(res.headers.get("x-bsb-upstream"), "upstream-2");
-		assert.match(res.headers.get("vercel-cdn-cache-control"), /s-maxage=60/);
 	});
 
 	await t.test("写入保留原始请求体与授权，不缓存", async () => {
@@ -98,18 +113,7 @@ test("Vercel 入口与共享代理", async (t) => {
 		assert.equal(calls.at(-1).method, "POST");
 		assert.equal(new TextDecoder().decode(calls.at(-1).body), body);
 		assert.equal(calls.at(-1).headers.get("authorization"), "Bearer test");
-		assert.equal(res.headers.get("vercel-cdn-cache-control"), "no-store");
-	});
-
-	await t.test("跳过缓存与更新检查", async () => {
-		for (const [path, init] of [
-			["/api/skipSegments/abcd", { headers: { "X-SKIP-CACHE": "1" } }],
-			["/api/update", {}],
-		]) {
-			const res = await request(path, init);
-			assert.equal(res.headers.get("cache-control"), "no-store");
-			assert.equal(res.headers.get("vercel-cdn-cache-control"), "no-store");
-		}
+		assert.equal(res.headers.get("cache-control"), "no-store");
 	});
 });
 
@@ -373,7 +377,7 @@ test("Turso 持久层：本地读、写入兜底与投票", async (t) => {
 	});
 });
 
-test("上游挂掉时回落到 Turso，并缓存成功回源", async (t) => {
+test("节点模式：自己回应所有 /api，回源只写库不透传", async (t) => {
 	const { db, localApi } = createLocalStack({ BSB_DB_MODE: "fallback" });
 	const calls = [];
 
@@ -382,41 +386,160 @@ test("上游挂掉时回落到 Turso，并缓存成功回源", async (t) => {
 		return new Response("unavailable", { status: 503 });
 	});
 
-	await t.test("全上游失败后返回本地快照", async () => {
-		assert.equal(await db.getPrefixSnapshot("skipSegments", SEED_PREFIX), null);
-		await seedSnapshot(db);
-		const res = await handleBsbRequest({
-			request: new Request(`https://mirror.example/api/skipSegments/${SEED_PREFIX}`),
-			env: { BSB_UPSTREAMS: "https://dead.example" },
+	const local = (path, init, env = { BSB_UPSTREAMS: "https://dead.example" }) =>
+		handleBsbRequest({
+			request: new Request(`https://mirror.example${path}`, init),
+			env,
 			localApi,
 		});
+
+	await t.test("上游挂掉时仍用库里已有的快照回应", async () => {
+		await seedSnapshot(db);
+		const res = await local(`/api/skipSegments/${SEED_PREFIX}`);
 		assert.equal(res.status, 200);
 		assert.equal(res.headers.get("x-bsb-data-source"), "local-db");
-		assert.ok(calls.some((call) => call.url.startsWith("https://dead.example")));
+		const body = await res.json();
+		assert.equal(body[0].segments[0].UUID, "seed-0001");
 	});
 
-	await t.test("回源成功时把快照写入数据库", async () => {
+	await t.test("回源成功时写入数据库，且响应体来自本地", async () => {
 		const videoID = "BV1yy411c7mv";
 		const prefix4 = videoPrefix4(videoID);
-		t.mock.method(globalThis, "fetch", async () =>
-			new Response(JSON.stringify([{ videoID, segments: [] }]), {
-				status: 200,
-				headers: { "content-type": "application/json", ETag: 'W/"abc"' },
-			}),
-		);
-		const pending = [];
-		const res = await handleBsbRequest({
-			request: new Request(`https://mirror.example/api/skipSegments/${prefix4}`),
-			env: { BSB_UPSTREAMS: "https://alive.example" },
-			localApi,
-			waitUntil: (promise) => pending.push(promise),
+		calls.length = 0;
+		t.mock.method(globalThis, "fetch", async (url) => {
+			calls.push({ url });
+			return new Response(
+				JSON.stringify([
+					{
+						videoID,
+						segments: [
+							{ UUID: "up-0001", category: "sponsor", segment: [3, 4], votes: 2 },
+						],
+					},
+				]),
+				{
+					status: 200,
+					headers: { "content-type": "application/json", ETag: 'W/"abc"' },
+				},
+			);
 		});
+
+		const res = await local(`/api/skipSegments/${prefix4}`);
 		assert.equal(res.status, 200);
-		await Promise.all(pending);
+		assert.equal(res.headers.get("x-bsb-data-source"), "local-db");
+		assert.match(res.headers.get("etag"), /mirror-skipSegments/);
+		const body = await res.json();
+		assert.equal(body[0].segments[0].UUID, "up-0001");
+
 		const stored = await db.getPrefixSnapshot("skipSegments", prefix4);
 		assert.ok(stored);
 		assert.equal(stored.etag, '"abc"');
 		assert.equal(stored.items.length, 1);
+		// 只向上游要了这一个 prefix
+		assert.deepEqual(calls.map((call) => call.url), [
+			`https://dead.example/api/skipSegments/${prefix4}`,
+		]);
+	});
+
+	await t.test("未实现的端点直接拒绝，而不是透传", async () => {
+		calls.length = 0;
+		const res = await local("/api/overview?api=1");
+		assert.equal(res.status, 501);
+		const body = await res.json();
+		assert.equal(body.error, "endpoint_not_implemented");
+		assert.equal(body.role, "mirror");
+		assert.ok(body.supported.includes("/api/skipSegments/:hashPrefix"));
+		assert.equal(calls.length, 0);
+	});
+
+	await t.test("BSB_RELAY_PATHS 显式声明的端点才允许中继", async () => {
+		const stack = createLocalStack({ BSB_RELAY_PATHS: "/api/overview" });
+		t.mock.method(globalThis, "fetch", async () =>
+			new Response(JSON.stringify({ ok: true, from: "upstream" }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			}),
+		);
+		const res = await handleBsbRequest({
+			request: new Request("https://mirror.example/api/overview?api=1"),
+			env: { BSB_UPSTREAMS: "https://alive.example" },
+			localApi: stack.localApi,
+		});
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("x-bsb-data-source"), "upstream-relay");
+		assert.equal((await res.json()).from, "upstream");
+		// 未声明的端点仍然拒绝
+		const denied = await handleBsbRequest({
+			request: new Request("https://mirror.example/api/leaderboard"),
+			env: { BSB_UPSTREAMS: "https://alive.example" },
+			localApi: stack.localApi,
+		});
+		assert.equal(denied.status, 501);
+	});
+
+	await t.test("segmentInfo 走本地库", async () => {
+		const res = await local("/api/segmentInfo?UUIDs=%5B%22seed-0001%22%5D");
+		assert.equal(res.status, 200);
+		assert.deepEqual(await res.json(), []);
+		const stack = createLocalStack();
+		await stack.db.insertLocalSegment({
+			uuid: "local-0001",
+			prefix: SEED_PREFIX,
+			videoID: SEED_VIDEO,
+			cid: "1",
+			category: "sponsor",
+			actionType: "skip",
+			startTime: 9,
+			endTime: 10,
+		});
+		const res2 = await handleBsbRequest({
+			request: new Request(
+				"https://mirror.example/api/segmentInfo?UUIDs=%5B%22local-0001%22%5D",
+			),
+			env: {},
+			localApi: stack.localApi,
+		});
+		const payload = await res2.json();
+		assert.equal(payload.length, 1);
+		assert.equal(payload[0].UUID, "local-0001");
+		assert.equal(payload[0].videoID, SEED_VIDEO);
+	});
+
+	await t.test("写入优先中继给上游，上游挂了才落库", async () => {
+		const stack = createLocalStack();
+		const relayBody = JSON.stringify([
+			{ UUID: "remote-0001", category: "sponsor", segment: [7, 8] },
+		]);
+		t.mock.method(globalThis, "fetch", async () =>
+			new Response(relayBody, {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			}),
+		);
+		const res = await handleBsbRequest({
+			request: new Request("https://mirror.example/api/skipSegments", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					videoID: SEED_VIDEO,
+					segments: [{ segment: [1, 2], category: "sponsor" }],
+				}),
+			}),
+			env: { BSB_UPSTREAMS: "https://alive.example" },
+			localApi: stack.localApi,
+		});
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("x-bsb-data-source"), "upstream-relay");
+		assert.equal(await res.text(), relayBody);
+		assert.equal(await stack.db.getLocalSegmentsByVideo(SEED_VIDEO).then((r) => r.length), 0);
+	});
+
+	await t.test("ready 反映数据库可用性", async () => {
+		const res = await local("/api/ready");
+		assert.equal(res.status, 200);
+		const body = await res.json();
+		assert.equal(body.ready, true);
+		assert.equal(body.role, "mirror");
 	});
 });
 
