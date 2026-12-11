@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { handleBsbRequest } from "../functions/_proxy.js";
 import handler from "./api/index.mjs";
-import { createMirrorDb, videoPrefix4 } from "./lib/db.mjs";
+import { createMirrorDb, sha256Hex, videoPrefix4 } from "./lib/db.mjs";
 import {
 	createLocalApi,
 	createLocalApiFromEnv,
@@ -569,6 +569,174 @@ test("Turso 持久层：本地读、写入兜底与投票", async (t) => {
 		});
 		assert.equal(res.status, 503);
 		assert.equal((await res.json()).error, "mirror_read_only_offline");
+	});
+});
+
+test("补充端点：lockCategories / videoLabels / portVideo 只从本地快照出数据", async (t) => {
+	const { db, localApi } = createLocalStack();
+	const videoA = "BV1lab0000001";
+	const videoB = "BV1lab0000002";
+	const videoC = "BV1lab0000003";
+	const prefixA = videoPrefix4(videoA);
+	const prefixB = videoPrefix4(videoB);
+	assert.notEqual(prefixA, prefixB);
+
+	const hashOf = (videoID) => sha256Hex(videoID);
+	// 同一 prefix 桶里只能有 hash 以它开头的视频：videoB 用合成 hash 占位
+	const videoBHash = `${prefixA}${"0".repeat(60)}`;
+
+	await db.putPrefixSnapshot("skipSegments", prefixA, [
+		{
+			videoID: videoA,
+			segments: [
+				{
+					cid: "200",
+					category: "sponsor",
+					actionType: "skip",
+					segment: [1, 2],
+					UUID: "seed-label-1",
+					votes: 3,
+					locked: 0,
+					videoDuration: 600,
+				},
+			],
+		},
+	]);
+	await db.putPrefixSnapshot("videoLabels", prefixA, [
+		{ videoID: videoA, segments: [{ cid: "200", category: "sponsor" }] },
+	]);
+	// 同一个 prefix 桶里放两条锁定记录，用来验证 slot 过滤
+	await db.putPrefixSnapshot("lockCategories", prefixA, [
+		{
+			videoID: videoA,
+			hash: hashOf(videoA),
+			reason: "",
+			categories: ["sponsor", "intro"],
+			actionTypes: ["skip", "mute"],
+		},
+		{
+			videoID: videoB,
+			hash: videoBHash,
+			reason: "blacklist",
+			categories: ["filler"],
+			actionTypes: ["skip"],
+		},
+	]);
+
+	const local = (path, init) =>
+		handleBsbRequest({
+			request: new Request(`https://mirror.example${path}`, init),
+			env: {},
+			localApi,
+		});
+
+	await t.test("lockCategories：prefix / 长前缀 / videoID / ETag", async () => {
+		const byPrefix = await local(`/api/lockCategories/${prefixA}`);
+		assert.equal(byPrefix.status, 200);
+		assert.equal(byPrefix.headers.get("x-bsb-data-source"), "local-db");
+		assert.match(byPrefix.headers.get("cache-control"), /s-maxage=60/);
+		const etag = byPrefix.headers.get("etag");
+		assert.match(etag, /"mirror-lockCategories;/);
+		assert.equal((await byPrefix.json()).length, 2);
+
+		const longPrefix = hashOf(videoA).slice(0, 8);
+		const byLongPrefix = await local(`/api/lockCategories/${longPrefix}`);
+		const filtered = await byLongPrefix.json();
+		assert.equal(filtered.length, 1);
+		assert.equal(filtered[0].videoID, videoA);
+
+		const revalidated = await local(`/api/lockCategories/${prefixA}`, {
+			headers: { "If-None-Match": etag },
+		});
+		assert.equal(revalidated.status, 304);
+
+		const skipped = await local(`/api/lockCategories/${prefixA}`, {
+			headers: { "X-SKIP-CACHE": "1" },
+		});
+		assert.equal(skipped.headers.get("cache-control"), "no-store");
+
+		const byVideo = await local(`/api/lockCategories?videoID=${videoA}`);
+		assert.equal(byVideo.status, 200);
+		assert.deepEqual(await byVideo.json(), {
+			reason: "",
+			categories: ["sponsor", "intro"],
+			actionTypes: ["skip", "mute"],
+		});
+
+		const missing = await local(`/api/lockCategories?videoID=${videoC}`);
+		assert.equal(missing.status, 404);
+		assert.equal(await missing.text(), "Not Found");
+
+		const empty = await local(`/api/lockCategories/${prefixB}`);
+		assert.equal(empty.status, 200);
+		assert.deepEqual(await empty.json(), []);
+		assert.equal(empty.headers.get("cache-control"), "no-store");
+	});
+
+	await t.test("videoLabels：prefix 列表与 videoID 明细（按 cid+category 关联分段）", async () => {
+		const byPrefix = await local(`/api/videoLabels/${prefixA}`);
+		assert.equal(byPrefix.status, 200);
+		assert.match(byPrefix.headers.get("etag"), /"mirror-videoLabels;/);
+		assert.deepEqual(await byPrefix.json(), [
+			{ videoID: videoA, segments: [{ cid: "200", category: "sponsor" }] },
+		]);
+
+		const byVideo = await local(`/api/videoLabels?videoID=${videoA}`);
+		assert.equal(byVideo.status, 200);
+		assert.deepEqual(await byVideo.json(), [
+			{
+				cid: "200",
+				category: "sponsor",
+				UUID: "seed-label-1",
+				locked: 0,
+				votes: 3,
+				videoDuration: 600,
+			},
+		]);
+
+		const none = await local(`/api/videoLabels?videoID=${videoC}`);
+		assert.equal(none.status, 200);
+		assert.deepEqual(await none.json(), []);
+	});
+
+	await t.test("portVideo 与参数校验", async () => {
+		const portVideo = await local(`/api/portVideo/${prefixA}`);
+		assert.equal(portVideo.status, 200);
+		assert.deepEqual(await portVideo.json(), []);
+
+		const portVideoByVideo = await local(`/api/portVideo?videoID=${videoA}`);
+		assert.equal(portVideoByVideo.status, 404);
+
+		for (const path of [
+			"/api/lockCategories",
+			"/api/videoLabels",
+		]) {
+			const res = await local(path);
+			assert.equal(res.status, 400);
+			assert.equal(await res.text(), "videoID not specified");
+		}
+		for (const path of [
+			"/api/lockCategories/zzzz",
+			"/api/videoLabels/zzzz",
+			"/api/portVideo/zzzz",
+		]) {
+			const res = await local(path);
+			assert.equal(res.status, 400);
+			assert.equal(
+				await res.text(),
+				"Hash prefix does not match format requirements.",
+			);
+		}
+
+		const write = await local(`/api/lockCategories/${prefixA}`, { method: "POST" });
+		assert.equal(write.status, 501);
+
+		// 501 的 supported 列表要把新端点算进去
+		const denied = await local("/api/lockCategories/../nope");
+		assert.ok(denied.status === 501 || denied.status === 400);
+		const other = await local("/api/isUserVIP?userID=x");
+		assert.equal(other.status, 501);
+		assert.ok((await other.json()).supported.includes("/api/lockCategories/:hashPrefix"));
 	});
 });
 

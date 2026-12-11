@@ -84,6 +84,9 @@ printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
 | `/api/capabilities`、`/api/status`、`/api/ready` | 自己产生，不透露上游身份 |
 | `/api/servers`、`/api/servers.json` | 从公开 server_list 聚合，不碰上游 |
 | `/api/skipSegments`、`/api/skipSegments/:hashPrefix` | 读本地库；快照过期才回源一个 prefix 写库 |
+| `/api/lockCategories`、`/api/lockCategories/:hashPrefix` | 只读本地快照；`?videoID=` 返回 `{reason, categories, actionTypes}`，无记录 `404 Not Found` |
+| `/api/videoLabels`、`/api/videoLabels/:hashPrefix` | 只读本地快照；`?videoID=` 按 `(cid, category)` 关联同 prefix 的 `skipSegments` 快照补齐 `UUID` / `votes` / `videoDuration`，无记录返回 `[]` |
+| `/api/portVideo`、`/api/portVideo/:hashPrefix` | 只读本地快照（当前全为空 prefix，返回 `[]`） |
 | `/api/segmentInfo` | 读本地 `local_segments` |
 | `/api/update` | 回源一次版本信息存进 `kv_cache`（TTL 6h），之后由本地回应；`X-SKIP-CACHE: 1` 强制刷新 |
 | `POST /api/skipSegments` | **先落本地库**再同步上游；同步失败留在 `pending` 队列，之后由请求触发的补同步重放 |
@@ -94,6 +97,7 @@ printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
 ## 行为
 
 - **读**：只从 Turso 出数据，`ETag` 为 `"mirror-skipSegments;{prefix4};{updatedAt};{localRevision}"`，支持 `If-None-Match` → `304`；`X-SKIP-CACHE: 1` 强制回源刷新并 `no-store`。
+- **补充端点不回源**：`lockCategories`、`videoLabels`、`portVideo` 只按 prefix 从 `prefix_snapshots` 读，自身不触发上游刷新（数据由离线导入或其他节点写入）；`ETag` 为 `"mirror-{endpoint};{prefix4};{updatedAt}"`，同样支持 `304`。
 - **回源**：仅在快照缺失或超过 `BSB_DB_MAX_AGE_SEC` 时，向 `BSB_UPSTREAMS` 请求 `/api/skipSegments/<prefix4>`，把结果写进 `prefix_snapshots` 后**由本地重新组装响应**。上游的 body、状态码、`Content-Type` 都不会被原样转发。
 - **写（默认 `BSB_WRITE_MODE=local-first`）**：先写 `local_segments` / `local_votes` 并立即对读请求生效，写完才把原始请求重放给 `BSB_UPSTREAMS`（保留 `Authorization`，超时 `BSB_WRITE_RELAY_TIMEOUT_MS`）。
   - 中继成功（`< 500`）：行标记 `sync_state='synced'`，响应头 `X-BSB-Write-Sync: synced`；读的时候按内容与上游快照去重，不会重复出现；
@@ -155,7 +159,7 @@ TURSO_DATABASE_URL="libsql://xxx.turso.io" TURSO_AUTH_TOKEN="..." \
 - 无持久磁盘：`node:sqlite`、embedded replica 都不可用，只能走 Turso 远程 HTTP。
 - 每实例独立冷启动，`serverListCache`（5 分钟内存缓存）命中率低于常驻边缘节点。
 - Vercel 的 CDN 是否缓存仍由平台决定，`X-SKIP-CACHE: 1` 不保证绕过平台已缓存的内容。
-- 当前只实现 `skipSegments` 的本地读写；`lockCategories`、`videoLabels`、`portVideo` 等未实现端点直接 `501`，只有写进 `BSB_RELAY_PATHS` 才中继上游。
+- 本地实现 `skipSegments`（读写）、`lockCategories` / `videoLabels` / `portVideo`（只读快照），其余端点（`segmentInfo` 之外的写入类、`contentLabels`、`searchSegments` 等）直接 `501`，只有写进 `BSB_RELAY_PATHS` 才中继上游。
 - 补同步不带 `Authorization`：需要鉴权的上游写入会在重试上限后停在 `pending`，仍能在本节点读到。
 - 补同步按 UUID 重放“最近一次”投票请求：同一个 UUID 在 `pending` 期间反复投票会合并成最后一次（本地 `delta` 仍然累加）。
 - 本地响应的快照过期判定用 `BSB_DB_MAX_AGE_SEC`，不做后台 SWR（Function 没有常驻进程）。

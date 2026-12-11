@@ -27,6 +27,12 @@ export const SUPPORTED_ENDPOINTS = [
 	"/api/servers.json",
 	"/api/skipSegments",
 	"/api/skipSegments/:hashPrefix",
+	"/api/lockCategories",
+	"/api/lockCategories/:hashPrefix",
+	"/api/videoLabels",
+	"/api/videoLabels/:hashPrefix",
+	"/api/portVideo",
+	"/api/portVideo/:hashPrefix",
 	"/api/segmentInfo",
 	"/api/voteOnSponsorTime",
 	"/api/viewedVideoSponsorTime",
@@ -35,6 +41,11 @@ export const SUPPORTED_ENDPOINTS = [
 
 const UPDATE_CACHE_KEY = "api/update";
 const UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
+const PUBLIC_READ_CACHE_CONTROL =
+	"public, max-age=30, s-maxage=60, stale-while-revalidate=120, stale-if-error=86400";
+
+// 补充端点：数据只从 Turso 快照出（离线导入或其他节点写入），本节点不回源、不刷新
+const SUPPLEMENTARY_ENDPOINTS = ["lockCategories", "videoLabels", "portVideo"];
 
 export function corsHeaders(extra = {}) {
 	return {
@@ -109,6 +120,27 @@ function prefixFromPath(pathname) {
 	if (pathname === "/api/skipSegments") return null;
 	if (!pathname.startsWith("/api/skipSegments/")) return null;
 	return pathname.slice("/api/skipSegments/".length);
+}
+
+function supplementaryFromPath(pathname) {
+	for (const endpoint of SUPPLEMENTARY_ENDPOINTS) {
+		if (pathname === `/api/${endpoint}`) return { endpoint, prefixParam: null };
+		const prefix = `/api/${endpoint}/`;
+		if (pathname.startsWith(prefix)) {
+			return { endpoint, prefixParam: pathname.slice(prefix.length) };
+		}
+	}
+	return null;
+}
+
+// 快照里 lockCategories 自带 videoID 的完整 hash，其余端点只有 videoID，按需现算
+export function supplementaryHashOf(item) {
+	const hash = String(item?.hash ?? "")
+		.trim()
+		.toLowerCase();
+	if (/^[0-9a-f]{4,64}$/.test(hash)) return hash;
+	const videoID = String(item?.videoID ?? "").trim();
+	return videoID ? sha256Hex(videoID) : "";
 }
 
 export function mergeAndFilterSegments({
@@ -423,9 +455,7 @@ export function createLocalApi({
 		}
 
 		const cacheControl =
-			output.length > 0
-				? "public, max-age=30, s-maxage=60, stale-while-revalidate=120, stale-if-error=86400"
-				: "no-store";
+			output.length > 0 ? PUBLIC_READ_CACHE_CONTROL : "no-store";
 
 		if (parsed.prefixParam !== null) {
 			return {
@@ -463,6 +493,141 @@ export function createLocalApi({
 		}
 
 		return jsonResponse(result.segments, {
+			method,
+			headers: {
+				"Cache-Control": skipCache ? "no-store" : result.cacheControl,
+				"X-BSB-Data-Source": "local-db",
+			},
+		});
+	}
+
+	// /api/videoLabels?videoID= 比快照多出 UUID / 票数 / 时长：按 (cid, category) 关联
+	// 同 prefix 的 skipSegments 快照把它们补齐，关联不到时保留空值，字段集合不变。
+	async function enrichLabelSegments(videoID, entry) {
+		let pool = [];
+		try {
+			const snapshot = await db.getPrefixSnapshot(SNAPSHOT_ENDPOINT, videoPrefix4(videoID));
+			for (const video of snapshot?.items || []) {
+				if (video?.videoID !== videoID || !Array.isArray(video.segments)) continue;
+				pool = pool.concat(video.segments);
+			}
+		} catch {
+			pool = [];
+		}
+		return (entry?.segments || []).map((label) => {
+			const cid = String(label?.cid ?? "");
+			const category = String(label?.category ?? "");
+			const sameCid = pool.filter((seg) => String(seg?.cid ?? "") === cid);
+			const match =
+				sameCid.find((seg) => String(seg?.category ?? "") === category) ||
+				sameCid[0] ||
+				null;
+			return {
+				cid,
+				category,
+				UUID: match?.UUID ? String(match.UUID) : "",
+				locked: Number(match?.locked) || 0,
+				votes: Number(match?.votes) || 0,
+				videoDuration: Number(match?.videoDuration) || 0,
+			};
+		});
+	}
+
+	async function readSupplementary({ endpoint, prefixParam, url, method }) {
+		let prefix4;
+		let fullPrefix = null;
+		let videoID = null;
+
+		if (prefixParam !== null) {
+			if (!PREFIX_PATTERN.test(prefixParam)) {
+				return {
+					error: textResponse("Hash prefix does not match format requirements.", {
+						status: 400,
+						method,
+					}),
+				};
+			}
+			fullPrefix = prefixParam.toLowerCase();
+			prefix4 = fullPrefix.slice(0, 4);
+		} else {
+			videoID = String(url.searchParams.get("videoID") ?? "").trim();
+			if (!videoID) {
+				return { error: textResponse("videoID not specified", { status: 400, method }) };
+			}
+			prefix4 = videoPrefix4(videoID);
+		}
+
+		const snapshot = await db.getPrefixSnapshot(endpoint, prefix4);
+		const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
+
+		if (videoID === null) {
+			const output = fullPrefix
+				? items.filter((item) => supplementaryHashOf(item).startsWith(fullPrefix))
+				: items;
+			return {
+				output,
+				etag: `"mirror-${endpoint};${prefix4};${snapshot?.updatedAt || 0}"`,
+				cacheControl: output.length > 0 ? PUBLIC_READ_CACHE_CONTROL : "no-store",
+			};
+		}
+
+		const entry = items.find((item) => item?.videoID === videoID) || null;
+
+		if (endpoint === "lockCategories") {
+			// 上游行为：单视频没有锁定记录时 404 Not Found
+			if (!entry) return { notFound: true };
+			return {
+				output: {
+					reason: String(entry.reason ?? ""),
+					categories: Array.isArray(entry.categories) ? entry.categories : [],
+					actionTypes: Array.isArray(entry.actionTypes) ? entry.actionTypes : [],
+				},
+				cacheControl: "no-store",
+			};
+		}
+
+		if (endpoint === "videoLabels") {
+			return {
+				output: entry ? await enrichLabelSegments(videoID, entry) : [],
+				cacheControl: "no-store",
+			};
+		}
+
+		// portVideo 没有单视频视图，快照里也只有空 prefix
+		return { notFound: true };
+	}
+
+	async function serveSupplementary({ endpoint, prefixParam, url, method, request, skipCache }) {
+		const result = await readSupplementary({ endpoint, prefixParam, url, method });
+		if (result.error) return result.error;
+		if (result.notFound) {
+			return textResponse("Not Found", {
+				status: 404,
+				method,
+				headers: { "Cache-Control": "no-store", "X-BSB-Data-Source": "local-db" },
+			});
+		}
+		if (result.etag) {
+			if (!skipCache && request.headers.get("if-none-match") === result.etag) {
+				return new Response(null, {
+					status: 304,
+					headers: {
+						ETag: result.etag,
+						"Cache-Control": "no-cache",
+						...corsHeaders({ "X-BSB-Data-Source": "local-db" }),
+					},
+				});
+			}
+			return jsonResponse(result.output, {
+				method,
+				headers: {
+					ETag: result.etag,
+					"Cache-Control": skipCache ? "no-store" : result.cacheControl,
+					"X-BSB-Data-Source": "local-db",
+				},
+			});
+		}
+		return jsonResponse(result.output, {
 			method,
 			headers: {
 				"Cache-Control": skipCache ? "no-store" : result.cacheControl,
@@ -1095,6 +1260,20 @@ export function createLocalApi({
 
 		if (pathname === "/api/update" && isRead) {
 			return handleUpdate({ url, method, scopedEnv, skipCache });
+		}
+
+		const supplementary = supplementaryFromPath(pathname);
+		if (supplementary) {
+			if (isRead) {
+				return serveSupplementary({
+					...supplementary,
+					url,
+					method,
+					request,
+					skipCache,
+				});
+			}
+			return deny(pathname, method);
 		}
 
 		if (pathname === "/api/segmentInfo" && isRead) {
