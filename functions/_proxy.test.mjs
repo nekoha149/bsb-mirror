@@ -133,3 +133,30 @@ test("TTL=0 returns no-store and 404 is cached", async () => {
 		delete globalThis.caches;
 	}
 });
+
+test("BSB_UPSTREAM_MAX_WAIT_MS 用尽后不再尝试下一个上游", async () => {
+	const originalFetch = globalThis.fetch;
+	let calls = 0;
+	globalThis.fetch = (url, init) => {
+		calls++;
+		return new Promise((resolve, reject) => {
+			init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+		});
+	};
+	try {
+		const startedAt = Date.now();
+		const res = await handleBsbRequest(
+			makeContext("https://bsb.example.com/api/skipSegments/0000", {
+				BSB_UPSTREAMS: "https://slow-a.example,https://slow-b.example",
+				BSB_UPSTREAM_MAX_WAIT_MS: "100",
+			}),
+		);
+		const elapsed = Date.now() - startedAt;
+		assert.equal(res.status, 502);
+		assert.equal(calls, 1);
+		assert.ok(elapsed < 1000, `等待 ${elapsed}ms，超过 100ms 预算太多`);
+		await res.text();
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});

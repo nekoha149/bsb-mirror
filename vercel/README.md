@@ -28,6 +28,7 @@
 | `BSB_WRITE_PRIMARY_FIRST` | `true` | `vps-first` 下写请求是否仍先送 primary |
 | `BSB_ROOT_REDIRECT` | `""` | `/` 跳转目标 |
 | `BSB_UPSTREAM_TIMEOUT_MS` | `5000` / `3000` | 单次上游超时（毫秒） |
+| `BSB_UPSTREAM_MAX_WAIT_MS` | `5000` | 单次请求等待整条上游链的总预算（毫秒）；每次尝试取单次超时与剩余预算的较小值，用尽即停 |
 
 持久层相关（仅 Vercel 侧）：
 

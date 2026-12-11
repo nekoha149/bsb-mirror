@@ -16,6 +16,7 @@ import { createTursoDriver } from "./turso.mjs";
 const PREFIX_PATTERN = /^[0-9a-f]{4,32}$/i;
 const SNAPSHOT_ENDPOINT = "skipSegments";
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 5000;
+const DEFAULT_UPSTREAM_MAX_WAIT_MS = 5000;
 
 export const SUPPORTED_ENDPOINTS = [
 	"/",
@@ -260,6 +261,11 @@ export function createLocalApi({
 		Number.isFinite(parsedTimeout) && parsedTimeout > 0
 			? parsedTimeout
 			: DEFAULT_UPSTREAM_TIMEOUT_MS;
+	const parsedMaxWait = Number(env.BSB_UPSTREAM_MAX_WAIT_MS ?? DEFAULT_UPSTREAM_MAX_WAIT_MS);
+	const upstreamMaxWaitMs =
+		Number.isFinite(parsedMaxWait) && parsedMaxWait > 0
+			? parsedMaxWait
+			: DEFAULT_UPSTREAM_MAX_WAIT_MS;
 	const relayPaths = String(env.BSB_RELAY_PATHS ?? "")
 		.split(",")
 		.map((item) => item.trim())
@@ -308,6 +314,7 @@ export function createLocalApi({
 			syncMaxAttempts,
 			maxAgeSec: Math.round(maxAgeMs / 1000),
 			upstreamTimeoutMs,
+			maxWaitMs: upstreamMaxWaitMs,
 			relayPaths,
 		};
 	}
@@ -339,11 +346,16 @@ export function createLocalApi({
 	// 回源只做一件事：抓一个 prefix 的快照写进数据库，绝不把上游响应直接回给客户端
 	async function refreshPrefix(prefix4, scopedEnv) {
 		const upstreams = resolveUpstreams(scopedEnv, "GET", true);
+		const deadline = Date.now() + upstreamMaxWaitMs;
 		for (const { origin } of upstreams) {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) break;
 			try {
-				const res = await fetchUpstream(`${origin}/api/skipSegments/${prefix4}`, {
-					headers: { accept: "application/json" },
-				});
+				const res = await fetchUpstream(
+					`${origin}/api/skipSegments/${prefix4}`,
+					{ headers: { accept: "application/json" } },
+					Math.min(upstreamTimeoutMs, remaining),
+				);
 				if (!res.ok) continue;
 				const items = await res.json();
 				if (!Array.isArray(items)) continue;
@@ -639,7 +651,10 @@ export function createLocalApi({
 	async function relayWrite({ request, url, method, body, scopedEnv, timeoutMs }) {
 		const upstreams = resolveUpstreams(scopedEnv, method, false);
 		const authorization = request.headers.get("authorization");
+		const deadline = Date.now() + upstreamMaxWaitMs;
 		for (const { origin } of upstreams) {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) break;
 			try {
 				const res = await fetchUpstream(
 					`${origin}${url.pathname}${url.search}`,
@@ -653,7 +668,7 @@ export function createLocalApi({
 							...(authorization ? { authorization } : {}),
 						},
 					},
-					timeoutMs ?? upstreamTimeoutMs,
+					Math.min(timeoutMs ?? upstreamTimeoutMs, remaining),
 				);
 				if (res.status < 500) return res;
 				await consumeResponse(res);
@@ -1124,13 +1139,20 @@ export function createLocalApi({
 
 	async function relayMetadata({ url, method, scopedEnv }) {
 		const upstreams = resolveUpstreams(scopedEnv, method, false);
+		const deadline = Date.now() + upstreamMaxWaitMs;
 		let lastError = null;
 		for (const { origin } of upstreams) {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) break;
 			try {
-				const res = await fetchUpstream(`${origin}${url.pathname}${url.search}`, {
-					method,
-					headers: { accept: "application/json" },
-				});
+				const res = await fetchUpstream(
+					`${origin}${url.pathname}${url.search}`,
+					{
+						method,
+						headers: { accept: "application/json" },
+					},
+					Math.min(upstreamTimeoutMs, remaining),
+				);
 				if (res.status >= 500) {
 					lastError = new Error(`upstream ${res.status}`);
 					continue;
@@ -1191,11 +1213,16 @@ export function createLocalApi({
 
 		if (!fresh || skipCache) {
 			const upstreams = resolveUpstreams(scopedEnv, "GET", true);
+			const deadline = Date.now() + upstreamMaxWaitMs;
 			for (const { origin } of upstreams) {
+				const remaining = deadline - Date.now();
+				if (remaining <= 0) break;
 				try {
-					const res = await fetchUpstream(`${origin}/api/update`, {
-						headers: { accept: "application/json" },
-					});
+					const res = await fetchUpstream(
+						`${origin}/api/update`,
+						{ headers: { accept: "application/json" } },
+						Math.min(upstreamTimeoutMs, remaining),
+					);
 					if (!res.ok) continue;
 					const text = await res.text();
 					JSON.parse(text); // 只缓存合法 JSON

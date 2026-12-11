@@ -4,6 +4,7 @@
 
 const DEFAULT_MULTI_CACHEABLE_TIMEOUT_MS = 3000;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 5000;
+const DEFAULT_UPSTREAM_MAX_WAIT_MS = 5000;
 // 唯讀端點邊緣快取時間（秒）。分段資料變動不頻繁，20 分鐘換取命中率；
 // 可用 BSB_EDGE_CACHE_TTL_SEC 覆寫，設 0 停用 Cache API 快取。
 const DEFAULT_EDGE_CACHE_TTL_SEC = 1200;
@@ -252,6 +253,16 @@ function getUpstreamTimeoutMs(env, cacheable, upstreamCount) {
 		return DEFAULT_MULTI_CACHEABLE_TIMEOUT_MS;
 	}
 	return DEFAULT_UPSTREAM_TIMEOUT_MS;
+}
+
+// 整条上游链的总预算：单次尝试取 min(单次超时, 剩余预算)，用尽即停。
+function getUpstreamMaxWaitMs(env) {
+	const raw = getRawEnv(env, "BSB_UPSTREAM_MAX_WAIT_MS", "");
+	if (raw) {
+		const parsed = Number(raw);
+		if (Number.isFinite(parsed) && parsed > 0) return parsed;
+	}
+	return DEFAULT_UPSTREAM_MAX_WAIT_MS;
 }
 
 function buildUpstreamHeaders(request) {
@@ -793,11 +804,18 @@ export async function handleBsbRequest(context) {
 		method === "GET" || method === "HEAD" ? null : await request.arrayBuffer();
 	const timeoutMs = getUpstreamTimeoutMs(env, cacheable, upstreams.length);
 	const upstreamHeaders = buildUpstreamHeaders(request);
+	const maxWaitMs = getUpstreamMaxWaitMs(env);
+	const deadline = Date.now() + maxWaitMs;
 
 	let lastError = null;
 	for (let i = 0; i < upstreams.length; i++) {
 		const { label, origin } = upstreams[i];
 		const isLast = i === upstreams.length - 1;
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) {
+			lastError = new Error(`Upstream wait budget of ${maxWaitMs}ms exhausted`);
+			break;
+		}
 		try {
 			const res = await fetchUpstream(
 				origin,
@@ -806,7 +824,7 @@ export async function handleBsbRequest(context) {
 				method,
 				upstreamHeaders,
 				body,
-				timeoutMs,
+				Math.min(timeoutMs, remaining),
 			);
 			if (res.status < 500 || isLast) {
 				const response = buildClientResponse(res, {

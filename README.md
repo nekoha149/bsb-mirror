@@ -180,6 +180,7 @@ server {
 | `BSB_WRITE_PRIMARY_FIRST` | `true` | `vps-first` 模式下，寫入請求是否仍優先送往 `BSB_PRIMARY_ORIGIN` |
 | `BSB_ROOT_REDIRECT` | `""` | `/` 跳轉目標（留空且無 `BSB_PRIMARY_ORIGIN` 時回傳 JSON 狀態） |
 | `BSB_UPSTREAM_TIMEOUT_MS` | `3000` / `5000` | 單次上游逾時（毫秒）；多上游可快取讀取預設 `3000` |
+| `BSB_UPSTREAM_MAX_WAIT_MS` | `5000` | 單次請求等待整條上游鏈的總預算（毫秒）；每次嘗試取單次逾時與剩餘預算的較小值，用盡即停 |
 | `BSB_EDGE_CACHE_TTL_SEC` | `1200` | 唯讀端點邊緣快取秒數（預設 20 分鐘）；設 `0` 停用 Cache API 快取 |
 
 </details>
