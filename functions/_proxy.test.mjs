@@ -134,7 +134,7 @@ test("TTL=0 returns no-store and 404 is cached", async () => {
 	}
 });
 
-test("BSB_UPSTREAM_MAX_WAIT_MS 用尽后不再尝试下一个上游", async () => {
+test("BSB_UPSTREAM_MAX_WAIT_MS 并发请求所有上游", async () => {
 	const originalFetch = globalThis.fetch;
 	let calls = 0;
 	globalThis.fetch = (url, init) => {
@@ -153,7 +153,7 @@ test("BSB_UPSTREAM_MAX_WAIT_MS 用尽后不再尝试下一个上游", async () =
 		);
 		const elapsed = Date.now() - startedAt;
 		assert.equal(res.status, 502);
-		assert.equal(calls, 1);
+		assert.equal(calls, 2, "两个上游应该同时收到请求");
 		assert.ok(elapsed < 1000, `等待 ${elapsed}ms，超过 100ms 预算太多`);
 		await res.text();
 	} finally {

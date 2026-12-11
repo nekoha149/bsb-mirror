@@ -326,51 +326,105 @@ export function createLocalApi({
 		return fn;
 	}
 
-	async function fetchUpstream(url, init = {}, timeoutMs = upstreamTimeoutMs) {
-		const controller =
-			typeof AbortController === "function" ? new AbortController() : null;
-		const timer = controller
-			? setTimeout(() => controller.abort(), timeoutMs)
-			: null;
+	async function fetchUpstream(
+		url,
+		init = {},
+		timeoutMs = upstreamTimeoutMs,
+		controller = null,
+	) {
+		const ctrl =
+			controller ||
+			(typeof AbortController === "function" ? new AbortController() : null);
+		const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
 		try {
 			return await resolveFetch()(url, {
 				...init,
 				redirect: "manual",
-				...(controller ? { signal: controller.signal } : {}),
+				...(ctrl ? { signal: ctrl.signal } : {}),
 			});
 		} finally {
 			if (timer !== null) clearTimeout(timer);
 		}
 	}
 
+	function cancelBody(res) {
+		try {
+			const body = res?.body;
+			if (body) body.cancel().catch(() => {});
+		} catch {
+			// 丢弃不需要的响应体，只为了释放连接
+		}
+	}
+
+	// 多上游并发：每个尝试独立超时，拿到第一个通过 validate 的结果后中止其余请求。
+	// validate 返回 { value } 表示可用，返回 null 表示继续等别的上游。
+	async function raceUpstreams(upstreams, buildUrl, init, validate, perAttemptMs) {
+		const controllers = new Map();
+		return new Promise((resolve) => {
+			let pending = upstreams.length;
+			let done = false;
+			const finish = (winner) => {
+				if (done) return;
+				done = true;
+				for (const [entry, controller] of controllers) {
+					if (!winner || entry !== winner.entry) controller.abort();
+				}
+				resolve(winner);
+			};
+			if (pending === 0) {
+				resolve(null);
+				return;
+			}
+			for (const entry of upstreams) {
+				const controller =
+					typeof AbortController === "function" ? new AbortController() : null;
+				if (controller) controllers.set(entry, controller);
+				fetchUpstream(buildUrl(entry), init, perAttemptMs, controller)
+					.then(async (res) => {
+						if (done) {
+							cancelBody(res);
+							return;
+						}
+						const accepted = await validate(res);
+						if (accepted) {
+							finish({ entry, res, value: accepted.value });
+						} else {
+							cancelBody(res);
+						}
+					})
+					.catch(() => null)
+					.finally(() => {
+						pending -= 1;
+						if (pending === 0) finish(null);
+					});
+			}
+		});
+	}
+
 	// 回源只做一件事：抓一个 prefix 的快照写进数据库，绝不把上游响应直接回给客户端
 	async function refreshPrefix(prefix4, scopedEnv) {
 		const upstreams = resolveUpstreams(scopedEnv, "GET", true);
-		const deadline = Date.now() + upstreamMaxWaitMs;
-		for (const { origin } of upstreams) {
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) break;
-			try {
-				const res = await fetchUpstream(
-					`${origin}/api/skipSegments/${prefix4}`,
-					{ headers: { accept: "application/json" } },
-					Math.min(upstreamTimeoutMs, remaining),
-				);
-				if (!res.ok) continue;
+		const winner = await raceUpstreams(
+			upstreams,
+			(entry) => `${entry.origin}/api/skipSegments/${prefix4}`,
+			{ headers: { accept: "application/json" } },
+			async (res) => {
+				if (!res.ok) return null;
 				const items = await res.json();
-				if (!Array.isArray(items)) continue;
-				await db.putPrefixSnapshot(
-					SNAPSHOT_ENDPOINT,
-					prefix4,
-					items,
-					normalizeStrongEtag(res.headers.get("etag")),
-					now(),
-				);
-				lastRefresh = { at: now(), ok: true, prefix: prefix4 };
-				return true;
-			} catch {
-				continue;
-			}
+				return Array.isArray(items) ? { value: items } : null;
+			},
+			Math.min(upstreamTimeoutMs, upstreamMaxWaitMs),
+		);
+		if (winner) {
+			await db.putPrefixSnapshot(
+				SNAPSHOT_ENDPOINT,
+				prefix4,
+				winner.value,
+				normalizeStrongEtag(winner.res.headers.get("etag")),
+				now(),
+			);
+			lastRefresh = { at: now(), ok: true, prefix: prefix4 };
+			return true;
 		}
 		lastRefresh = { at: now(), ok: false, prefix: prefix4 };
 		return false;
@@ -651,32 +705,27 @@ export function createLocalApi({
 	async function relayWrite({ request, url, method, body, scopedEnv, timeoutMs }) {
 		const upstreams = resolveUpstreams(scopedEnv, method, false);
 		const authorization = request.headers.get("authorization");
-		const deadline = Date.now() + upstreamMaxWaitMs;
-		for (const { origin } of upstreams) {
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) break;
-			try {
-				const res = await fetchUpstream(
-					`${origin}${url.pathname}${url.search}`,
-					{
-						method,
-						body,
-						headers: {
-							"content-type":
-								request.headers.get("content-type") || "application/json",
-							accept: "application/json",
-							...(authorization ? { authorization } : {}),
-						},
-					},
-					Math.min(timeoutMs ?? upstreamTimeoutMs, remaining),
-				);
-				if (res.status < 500) return res;
+		const winner = await raceUpstreams(
+			upstreams,
+			(entry) => `${entry.origin}${url.pathname}${url.search}`,
+			{
+				method,
+				body,
+				headers: {
+					"content-type":
+						request.headers.get("content-type") || "application/json",
+					accept: "application/json",
+					...(authorization ? { authorization } : {}),
+				},
+			},
+			async (res) => {
+				if (res.status < 500) return { value: res };
 				await consumeResponse(res);
-			} catch {
-				continue;
-			}
-		}
-		return null;
+				return null;
+			},
+			Math.min(timeoutMs ?? upstreamTimeoutMs, upstreamMaxWaitMs),
+		);
+		return winner ? winner.res : null;
 	}
 
 	async function consumeResponse(res) {
@@ -1138,52 +1187,41 @@ export function createLocalApi({
 	}
 
 	async function relayMetadata({ url, method, scopedEnv }) {
-		const upstreams = resolveUpstreams(scopedEnv, method, false);
-		const deadline = Date.now() + upstreamMaxWaitMs;
-		let lastError = null;
-		for (const { origin } of upstreams) {
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) break;
-			try {
-				const res = await fetchUpstream(
-					`${origin}${url.pathname}${url.search}`,
-					{
-						method,
-						headers: { accept: "application/json" },
-					},
-					Math.min(upstreamTimeoutMs, remaining),
-				);
-				if (res.status >= 500) {
-					lastError = new Error(`upstream ${res.status}`);
-					continue;
-				}
+		const winner = await raceUpstreams(
+			resolveUpstreams(scopedEnv, method, false),
+			(entry) => `${entry.origin}${url.pathname}${url.search}`,
+			{ method, headers: { accept: "application/json" } },
+			async (res) => {
+				if (res.status >= 500) return null;
 				const text = method === "HEAD" ? null : await res.text();
-				return new Response(text, {
-					status: res.status,
-					headers: {
-						"Content-Type":
-							res.headers.get("content-type") || "application/json; charset=utf-8",
-						"Cache-Control": "no-store",
-						...corsHeaders({ "X-BSB-Data-Source": "upstream-relay" }),
-					},
-				});
-			} catch (err) {
-				lastError = err;
-				continue;
-			}
-		}
-		return jsonResponse(
-			{
-				ok: false,
-				error: "upstream_unavailable",
-				detail: lastError instanceof Error ? lastError.message : "unknown_error",
+				return { value: text };
 			},
-			{
-				status: 502,
-				method,
-				headers: { "Cache-Control": "no-store" },
-			},
+			Math.min(upstreamTimeoutMs, upstreamMaxWaitMs),
 		);
+		if (!winner) {
+			return jsonResponse(
+				{
+					ok: false,
+					error: "upstream_unavailable",
+					detail: "all upstreams failed",
+				},
+				{
+					status: 502,
+					method,
+					headers: { "Cache-Control": "no-store" },
+				},
+			);
+		}
+		return new Response(winner.value, {
+			status: winner.res.status,
+			headers: {
+				"Content-Type":
+					winner.res.headers.get("content-type") ||
+					"application/json; charset=utf-8",
+				"Cache-Control": "no-store",
+				...corsHeaders({ "X-BSB-Data-Source": "upstream-relay" }),
+			},
+		});
 	}
 
 	function deny(pathname, method) {
@@ -1212,38 +1250,36 @@ export function createLocalApi({
 		const fresh = cached && now() - cached.updatedAt <= UPDATE_TTL_MS;
 
 		if (!fresh || skipCache) {
-			const upstreams = resolveUpstreams(scopedEnv, "GET", true);
-			const deadline = Date.now() + upstreamMaxWaitMs;
-			for (const { origin } of upstreams) {
-				const remaining = deadline - Date.now();
-				if (remaining <= 0) break;
-				try {
-					const res = await fetchUpstream(
-						`${origin}/api/update`,
-						{ headers: { accept: "application/json" } },
-						Math.min(upstreamTimeoutMs, remaining),
-					);
-					if (!res.ok) continue;
+			const winner = await raceUpstreams(
+				resolveUpstreams(scopedEnv, "GET", true),
+				(entry) => `${entry.origin}/api/update`,
+				{ headers: { accept: "application/json" } },
+				async (res) => {
+					if (!res.ok) return null;
 					const text = await res.text();
-					JSON.parse(text); // 只缓存合法 JSON
-					await db.putKvCache(
-						UPDATE_CACHE_KEY,
-						res.status,
-						res.headers.get("content-type") || "application/json; charset=utf-8",
-						text,
-						res.headers.get("etag"),
-						now(),
-					);
-					return jsonResponse(JSON.parse(text), {
-						method,
-						headers: {
-							"Cache-Control": "public, max-age=300, s-maxage=600",
-							"X-BSB-Data-Source": "local-db",
-						},
-					});
-				} catch {
-					continue;
-				}
+					const json = JSON.parse(text); // 只缓存合法 JSON
+					return { value: { text, json } };
+				},
+				Math.min(upstreamTimeoutMs, upstreamMaxWaitMs),
+			);
+			if (winner) {
+				const { text, json } = winner.value;
+				await db.putKvCache(
+					UPDATE_CACHE_KEY,
+					winner.res.status,
+					winner.res.headers.get("content-type") ||
+						"application/json; charset=utf-8",
+					text,
+					winner.res.headers.get("etag"),
+					now(),
+				);
+				return jsonResponse(json, {
+					method,
+					headers: {
+						"Cache-Control": "public, max-age=300, s-maxage=600",
+						"X-BSB-Data-Source": "local-db",
+					},
+				});
 			}
 			if (cached) return serveCachedUpdate(cached, method);
 			return jsonResponse(

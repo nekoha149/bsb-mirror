@@ -24,7 +24,7 @@
    * **純本地模式**：留空 `UPSTREAM_PRIMARY`，透過 `bsb-mirrorctl import` 匯入公開的 CSV / `.zip` 資料庫，或當成全新節點獨立讀寫。
    * **上游同步模式**：填入自訂的 `UPSTREAM_PRIMARY` 後預設採 **按需回源 + 本地 SQLite 持久快取 + 背景 SWR（強 ETag `304`）**（`SYNC_MODE=on-demand`），**不會**週期性掃描 65,536 個前綴造成上游負擔；主站連不上時自動改由本地 SQLite 接手查詢。如需全庫預熱或定期同步，建議使用 `bsb-mirrorctl import` 匯入 `database.zip`，或設定 `SYNC_DUMP_URL`（每次僅發 1 個條件 `304` 請求下載同步）。
 2. **EdgeOne 邊緣代理（`functions/`）**
-   部署在 Tencent EdgeOne Makers，負責邊緣快取（Cache API 顯式寫入，預設 20 分鐘、`stale-if-error=86400`）與多上游故障切換。未填任何上游環境變數時，`/api/*` 會直接回傳 `503 upstream_not_configured`。
+   部署在 Tencent EdgeOne Makers，負責邊緣快取（Cache API 顯式寫入，預設 20 分鐘、`stale-if-error=86400`）與多上游並發請求（先回傳者勝出）。未填任何上游環境變數時，`/api/*` 會直接回傳 `503 upstream_not_configured`。
 3. **Vercel 镜像节点（`vercel/`）**
    独立的镜像节点而非代理：`/api/*` 的每个响应都由它自己产生，数据存放在 **Turso（libSQL）**，上游只作为按需回源的数据来源和写入同步目标；未实现的端点直接 `501`，不透传上游响应。提交/投票**先落库再同步上游**（同步失败留 `pending`，之后补同步重放），只有 `BSB_WRITE_MODE=relay-first` 才回到「先中继」的旧行为。零 npm 依赖（Turso 走 SQL-over-HTTP）。部署、环境变量与限制见 [`vercel/README.md`](vercel/README.md)。
 
@@ -180,7 +180,7 @@ server {
 | `BSB_WRITE_PRIMARY_FIRST` | `true` | `vps-first` 模式下，寫入請求是否仍優先送往 `BSB_PRIMARY_ORIGIN` |
 | `BSB_ROOT_REDIRECT` | `""` | `/` 跳轉目標（留空且無 `BSB_PRIMARY_ORIGIN` 時回傳 JSON 狀態） |
 | `BSB_UPSTREAM_TIMEOUT_MS` | `3000` / `5000` | 單次上游逾時（毫秒）；多上游可快取讀取預設 `3000` |
-| `BSB_UPSTREAM_MAX_WAIT_MS` | `5000` | 單次請求等待整條上游鏈的總預算（毫秒）；每次嘗試取單次逾時與剩餘預算的較小值，用盡即停 |
+| `BSB_UPSTREAM_MAX_WAIT_MS` | `5000` | 單次請求等待整條上游鏈的總預算（毫秒）；多上游並發請求，總等待不超過此預算 |
 | `BSB_EDGE_CACHE_TTL_SEC` | `1200` | 唯讀端點邊緣快取秒數（預設 20 分鐘）；設 `0` 停用 Cache API 快取 |
 
 </details>

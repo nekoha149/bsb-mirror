@@ -28,7 +28,7 @@
 | `BSB_WRITE_PRIMARY_FIRST` | `true` | `vps-first` 下写请求是否仍先送 primary |
 | `BSB_ROOT_REDIRECT` | `""` | `/` 跳转目标 |
 | `BSB_UPSTREAM_TIMEOUT_MS` | `5000` / `3000` | 单次上游超时（毫秒） |
-| `BSB_UPSTREAM_MAX_WAIT_MS` | `5000` | 单次请求等待整条上游链的总预算（毫秒）；每次尝试取单次超时与剩余预算的较小值，用尽即停 |
+| `BSB_UPSTREAM_MAX_WAIT_MS` | `5000` | 单次请求等待整条上游链的总预算（毫秒）；多上游并发请求，总等待不超过此预算，用尽即放弃 |
 
 持久层相关（仅 Vercel 侧）：
 
@@ -99,8 +99,8 @@ printf 'eyJ...'       | vercel env add TURSO_AUTH_TOKEN production
 
 - **读**：只从 Turso 出数据，`ETag` 为 `"mirror-skipSegments;{prefix4};{updatedAt};{localRevision}"`，支持 `If-None-Match` → `304`；`X-SKIP-CACHE: 1` 强制回源刷新并 `no-store`。
 - **补充端点不回源**：`lockCategories`、`videoLabels`、`portVideo` 只按 prefix 从 `prefix_snapshots` 读，自身不触发上游刷新（数据由离线导入或其他节点写入）；`ETag` 为 `"mirror-{endpoint};{prefix4};{updatedAt}"`，同样支持 `304`。
-- **回源**：仅在快照缺失或超过 `BSB_DB_MAX_AGE_SEC` 时，向 `BSB_UPSTREAMS` 请求 `/api/skipSegments/<prefix4>`，把结果写进 `prefix_snapshots` 后**由本地重新组装响应**。上游的 body、状态码、`Content-Type` 都不会被原样转发。
-- **写（默认 `BSB_WRITE_MODE=local-first`）**：先写 `local_segments` / `local_votes` 并立即对读请求生效，写完才把原始请求重放给 `BSB_UPSTREAMS`（保留 `Authorization`，超时 `BSB_WRITE_RELAY_TIMEOUT_MS`）。
+- **回源**：仅在快照缺失或超过 `BSB_DB_MAX_AGE_SEC` 时，**并发**请求 `BSB_UPSTREAMS` 里的所有上游的 `/api/skipSegments/<prefix4>`，取第一个合法响应写进 `prefix_snapshots`，其余的立即中止，然后**由本地重新组装响应**。上游的 body、状态码、`Content-Type` 都不会被原样转发。
+- **写（默认 `BSB_WRITE_MODE=local-first`）**：先写 `local_segments` / `local_votes` 并立即对读请求生效，写完才把原始请求**并发**重放给 `BSB_UPSTREAMS`（保留 `Authorization`，超时 `BSB_WRITE_RELAY_TIMEOUT_MS`）。配了多个上游时每个上游都会收到一份，权威服务器可能因此收到重复提交/重复票，只应把彼此隔离的入口放进同一条上游链。
   - 中继成功（`< 500`）：行标记 `sync_state='synced'`，响应头 `X-BSB-Write-Sync: synced`；读的时候按内容与上游快照去重，不会重复出现；
   - 中继失败：行留在 `pending`，响应头 `X-BSB-Write-Sync: pending`，本次提交依然算成功（`BSB_SURVIVAL_WRITES=false` 且完全没配上上游时除外，那种情况直接 `503`）；
   - **补同步**：每个实例每 `BSB_WRITE_SYNC_INTERVAL_SEC`（默认 30s）最多把 `pending` 队列里的一批（`BSB_WRITE_SYNC_BATCH`）按保存的原始 payload 重放一次，最多试 `BSB_WRITE_SYNC_MAX_ATTEMPTS` 次。补同步不阻塞响应：有 `waitUntil` 就交给平台，否则自生自灭，行还在库里，下次再试。

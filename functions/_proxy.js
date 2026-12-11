@@ -280,18 +280,26 @@ function buildUpstreamHeaders(request) {
 	return out;
 }
 
-async function fetchUpstream(origin, pathname, search, method, headers, body, timeoutMs) {
+async function fetchUpstream(
+	origin,
+	pathname,
+	search,
+	method,
+	headers,
+	body,
+	timeoutMs,
+	controller = null,
+) {
 	const targetUrl = `${origin}${pathname}${search}`;
-	const controller =
-		typeof AbortController === "function" ? new AbortController() : null;
-	const timer = controller
-		? setTimeout(() => controller.abort(), timeoutMs)
-		: null;
+	const ctrl =
+		controller ||
+		(typeof AbortController === "function" ? new AbortController() : null);
+	const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
 	const init = {
 		method,
 		headers,
 		redirect: "manual",
-		...(controller ? { signal: controller.signal } : {}),
+		...(ctrl ? { signal: ctrl.signal } : {}),
 	};
 	if (body !== null && method !== "GET" && method !== "HEAD") {
 		init.body = body;
@@ -300,6 +308,15 @@ async function fetchUpstream(origin, pathname, search, method, headers, body, ti
 		return await fetch(targetUrl, init);
 	} finally {
 		if (timer !== null) clearTimeout(timer);
+	}
+}
+
+function cancelBody(res) {
+	try {
+		const body = res?.body;
+		if (body) body.cancel().catch(() => {});
+	} catch {
+		// 丢弃不需要的响应体，只为了释放连接
 	}
 }
 
@@ -805,64 +822,104 @@ export async function handleBsbRequest(context) {
 	const timeoutMs = getUpstreamTimeoutMs(env, cacheable, upstreams.length);
 	const upstreamHeaders = buildUpstreamHeaders(request);
 	const maxWaitMs = getUpstreamMaxWaitMs(env);
-	const deadline = Date.now() + maxWaitMs;
+	const perAttemptMs = Math.min(timeoutMs, maxWaitMs);
+	const controllers = new Map();
+	const failures = [];
+	let pending = upstreams.length;
+	let done = false;
 
-	let lastError = null;
-	for (let i = 0; i < upstreams.length; i++) {
-		const { label, origin } = upstreams[i];
-		const isLast = i === upstreams.length - 1;
-		const remaining = deadline - Date.now();
-		if (remaining <= 0) {
-			lastError = new Error(`Upstream wait budget of ${maxWaitMs}ms exhausted`);
-			break;
-		}
-		try {
-			const res = await fetchUpstream(
-				origin,
+	// 多上游并发：谁先返回 <500 就用谁，立刻中止其余请求。
+	const winner = await new Promise((resolve) => {
+		const finish = (result) => {
+			if (done) return;
+			done = true;
+			for (const [entry, controller] of controllers) {
+				if (!result || entry !== result.entry) controller.abort();
+			}
+			if (result) {
+				for (const item of failures) cancelBody(item.res);
+			}
+			resolve(result);
+		};
+		for (const [index, entry] of upstreams.entries()) {
+			const controller =
+				typeof AbortController === "function" ? new AbortController() : null;
+			if (controller) controllers.set(entry, controller);
+			fetchUpstream(
+				entry.origin,
 				url.pathname,
 				url.search,
 				method,
 				upstreamHeaders,
 				body,
-				Math.min(timeoutMs, remaining),
-			);
-			if (res.status < 500 || isLast) {
-				const response = buildClientResponse(res, {
-					method,
-					cacheable,
-					skipCache,
-					upstreamLabel: label,
-					edgeCacheTtlSec,
-				});
-				const storable =
-					edgeCache &&
-					cacheKey &&
-					(res.status === 200 || res.status === 404) &&
-					!res.headers.get("set-cookie") &&
-					res.headers.get("vary") !== "*";
-				if (storable) {
-					const stored = response.clone();
-					const put = edgeCache.put(cacheKey, stored).catch((err) => {
-						console.error("[bsb-mirror] edge cache put failed", String(err));
-					});
-					if (typeof context.waitUntil === "function") {
-						context.waitUntil(put);
+				perAttemptMs,
+				controller,
+			)
+				.then((res) => {
+					if (res.status < 500) {
+						finish({ entry, res });
+					} else if (done) {
+						cancelBody(res);
+					} else {
+						failures.push({ index, res });
 					}
-					response.headers.set("X-BSB-Cache", "miss");
-				}
-				return response;
-			}
-			lastError = new Error(`Upstream ${label} returned HTTP ${res.status}`);
-		} catch (err) {
-			lastError = err;
+				})
+				.catch(() => null)
+				.finally(() => {
+					pending -= 1;
+					if (pending === 0) finish(null);
+				});
 		}
+	});
+
+	// 全部是 5xx 时保留原有行为：原样返回末位上游的响应
+	let final = winner;
+	if (!final) {
+		let fallback = null;
+		for (const item of failures) {
+			if (!fallback || item.index > fallback.index) fallback = item;
+		}
+		if (fallback) {
+			for (const item of failures) {
+				if (item !== fallback) cancelBody(item.res);
+			}
+			final = { entry: upstreams[fallback.index], res: fallback.res };
+		}
+	}
+
+	if (final) {
+		const { entry, res } = final;
+		const response = buildClientResponse(res, {
+			method,
+			cacheable,
+			skipCache,
+			upstreamLabel: entry.label,
+			edgeCacheTtlSec,
+		});
+		const storable =
+			edgeCache &&
+			cacheKey &&
+			(res.status === 200 || res.status === 404) &&
+			!res.headers.get("set-cookie") &&
+			res.headers.get("vary") !== "*";
+		if (storable) {
+			const stored = response.clone();
+			const put = edgeCache.put(cacheKey, stored).catch((err) => {
+				console.error("[bsb-mirror] edge cache put failed", String(err));
+			});
+			if (typeof context.waitUntil === "function") {
+				context.waitUntil(put);
+			}
+			response.headers.set("X-BSB-Cache", "miss");
+		}
+		return response;
 	}
 
 	return new Response(
 		JSON.stringify({
 			ok: false,
 			error: "upstream_unavailable",
-			detail: lastError instanceof Error ? lastError.message : "unknown_error",
+			detail: "all upstreams failed",
 		}),
 		{
 			status: 502,

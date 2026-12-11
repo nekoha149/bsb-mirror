@@ -1141,7 +1141,7 @@ test("节点模式：自己回应所有 /api，回源只写库不透传", async 
 });
 
 test("BSB_UPSTREAM_MAX_WAIT_MS 限制整条上游链的总等待", async (t) => {
-	// 上游一直不回：预算用尽后必须停手，不能 N 个上游各等一次
+	// 多上游并发：总等待是最慢的那一次，不是 N 次相加
 	const slow = createLocalStack({ BSB_UPSTREAM_MAX_WAIT_MS: "150" });
 	const slowCalls = [];
 	t.mock.method(globalThis, "fetch", (url, init) => {
@@ -1158,8 +1158,32 @@ test("BSB_UPSTREAM_MAX_WAIT_MS 限制整条上游链的总等待", async (t) => 
 	});
 	const elapsed = Date.now() - startedAt;
 	assert.equal(slowRes.status, 200);
-	assert.equal(slowCalls.length, 1, "预算用尽后不应再尝试下一个上游");
+	assert.equal(slowCalls.length, 2, "两个上游应该同时收到请求");
 	assert.ok(elapsed < 1000, `等待 ${elapsed}ms，超过 150ms 预算太多`);
+
+	// 并发取最快：慢的上游不拖住快的那台
+	const mixed = createLocalStack({ BSB_UPSTREAM_MAX_WAIT_MS: "2000" });
+	const mixedCalls = [];
+	t.mock.method(globalThis, "fetch", (url, init) => {
+		mixedCalls.push(String(url));
+		if (String(url).startsWith("https://slow.example")) {
+			return new Promise((resolve, reject) => {
+				init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+			});
+		}
+		return new Response("[]", { status: 200 });
+	});
+	const mixedStartedAt = Date.now();
+	const mixedRes = await handleBsbRequest({
+		request: new Request("https://mirror.example/api/skipSegments?videoID=BV1xx411c7mu"),
+		env: { BSB_UPSTREAMS: "https://slow.example,https://fast.example" },
+		localApi: mixed.localApi,
+	});
+	const mixedElapsed = Date.now() - mixedStartedAt;
+	assert.equal(mixedRes.status, 200);
+	assert.deepEqual(await mixedRes.json(), []);
+	assert.equal(mixedCalls.length, 2);
+	assert.ok(mixedElapsed < 1000, `被慢上游拖到 ${mixedElapsed}ms`);
 
 	// 快速失败仍要在预算内切换
 	const failFast = createLocalStack({ BSB_UPSTREAM_MAX_WAIT_MS: "1000" });
