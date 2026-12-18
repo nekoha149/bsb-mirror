@@ -39,11 +39,16 @@ export default {
 			localApi: resolveLocalApi(env),
 			requireLocalApi: true,
 		});
-		response.headers.set("X-BSB-Mirror", "bsb-vercel-mirror");
-		response.headers.set(
+		const headers = new Headers(response.headers);
+		headers.set("X-BSB-Mirror", "bsb-vercel-mirror");
+		headers.set(
 			"Vercel-CDN-Cache-Control",
 			response.headers.get("Cache-Control") || "no-store",
 		);
-		return response;
+		return new Response(response.body, {
+			status: response.status,
+			statusText: response.statusText,
+			headers,
+		});
 	},
 };

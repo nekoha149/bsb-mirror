@@ -5,6 +5,6 @@
 	"buildCommand": "",
 	"rewrites": [
 		{ "source": "/((?!api/|\\.well-known/).*)", "destination": "/api/index" },
-		{ "source": "/api/:path*", "destination": "/api/index" }
+		{ "source": "/api/(.*)", "destination": "/api/index" }
 	]
 }

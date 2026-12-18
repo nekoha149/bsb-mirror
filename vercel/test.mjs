@@ -103,6 +103,15 @@ test("Vercel 入口：节点模式，未配置持久层时兜底转发上游", a
 		assert.equal(mirror.role, "mirror");
 		assert.equal(mirror.db, 47);
 	});
+
+	await t.test("没有持久层时 / 重定向不会因响应头不可变而 500", async () => {
+		process.env.BSB_PRIMARY_ORIGIN = "https://primary.example";
+		const res = await request("/");
+		assert.equal(res.status, 302);
+		assert.equal(res.headers.get("location"), "https://primary.example/");
+		assert.equal(res.headers.get("x-bsb-mirror"), "bsb-vercel-mirror");
+		assert.equal(res.headers.get("vercel-cdn-cache-control"), "no-store");
+	});
 });
 
 test("数据库不可用时兜底转发上游", async (t) => {
@@ -258,8 +267,12 @@ test("部署路由只把非 .well-known 的请求交给函数", async () => {
 	const config = JSON.parse(await readFile(new URL("./vercel.json", import.meta.url)));
 	const sources = config.rewrites.map(({ source }) => source);
 	assert.equal(sources.length, 2);
-	assert.equal(sources[1], "/api/:path*");
+	assert.equal(sources[1], "/api/(.*)");
 	assert.ok(config.rewrites.every(({ destination }) => destination === "/api/index"));
+	// 命名参数（:path*）会被 Vercel 追加到查询串，导致上游报 Unknown query parameter
+	for (const source of sources) {
+		assert.ok(!/:[a-zA-Z_]/.test(source), `${source} 不应包含命名路径参数`);
+	}
 	// 兜底规则必须同时覆盖 / 与 /mirror，并排除 api/ 与 .well-known/
 	const rootPattern = new RegExp(`^${sources[0]}$`);
 	for (const path of ["/", "/mirror", "/mirror/", "/anything"]) {
