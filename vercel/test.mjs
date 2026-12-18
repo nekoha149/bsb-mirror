@@ -16,7 +16,7 @@ import {
 } from "./lib/turso.mjs";
 import { createSqliteDriver } from "./test/sqlite-driver.mjs";
 
-test("Vercel 入口：节点模式，不配置持久层就明确报错", async (t) => {
+test("Vercel 入口：节点模式，未配置持久层时兜底转发上游", async (t) => {
 	const keys = Object.keys(process.env).filter((key) => key.startsWith("BSB_"));
 	const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 	for (const key of keys) delete process.env[key];
@@ -30,10 +30,10 @@ test("Vercel 入口：节点模式，不配置持久层就明确报错", async (
 	const request = (path, init) =>
 		handler.fetch(new Request(`https://mirror.example${path}`, init));
 
-	await t.test("没有 TURSO 变量时拒绝提供数据端点", async () => {
+	await t.test("没有 TURSO 变量且没有上游时明确报错", async () => {
 		const res = await request("/api/skipSegments?videoID=test");
 		assert.equal(res.status, 503);
-		assert.equal((await res.json()).error, "storage_not_configured");
+		assert.equal((await res.json()).error, "upstream_not_configured");
 		assert.equal(res.headers.get("x-bsb-mirror"), "bsb-vercel-mirror");
 		assert.equal(res.headers.get("vercel-cdn-cache-control"), "no-store");
 		const info = await request("/mirror");
@@ -102,6 +102,102 @@ test("Vercel 入口：节点模式，不配置持久层就明确报错", async (
 		const mirror = await (await request("/mirror")).json();
 		assert.equal(mirror.role, "mirror");
 		assert.equal(mirror.db, 47);
+	});
+});
+
+test("数据库不可用时兜底转发上游", async (t) => {
+	const calls = [];
+	t.mock.method(globalThis, "fetch", async (url, init) => {
+		calls.push({
+			url: String(url),
+			method: init?.method,
+			body: init?.body ? new TextDecoder().decode(init.body) : "",
+		});
+		return new Response(JSON.stringify([{ from: "upstream" }]), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	});
+
+	await t.test("未配置 Turso 时转发上游", async () => {
+		calls.length = 0;
+		const res = await handleBsbRequest({
+			request: new Request(
+				"https://mirror.example/api/skipSegments?videoID=BV1xx411c7mu",
+			),
+			env: { BSB_UPSTREAMS: "https://upstream.example" },
+			localApi: null,
+			requireLocalApi: true,
+		});
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("x-bsb-data-source"), "upstream-fallback");
+		assert.deepEqual(await res.json(), [{ from: "upstream" }]);
+		assert.equal(calls.length, 1);
+		assert.equal(
+			calls[0].url,
+			"https://upstream.example/api/skipSegments?videoID=BV1xx411c7mu",
+		);
+	});
+
+	await t.test("数据库报错时读请求转发上游", async () => {
+		const failingDb = new Proxy(
+			{},
+			{
+				get() {
+					return async () => {
+						throw new Error("turso down");
+					};
+				},
+			},
+		);
+		const localApi = createLocalApi({ db: failingDb, env: { BSB_DB_MODE: "fallback" } });
+		calls.length = 0;
+		const res = await handleBsbRequest({
+			request: new Request(
+				"https://mirror.example/api/skipSegments?videoID=BV1xx411c7mu",
+			),
+			env: { BSB_UPSTREAMS: "https://upstream.example" },
+			localApi,
+			requireLocalApi: true,
+		});
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("x-bsb-data-source"), "upstream-fallback");
+		assert.deepEqual(await res.json(), [{ from: "upstream" }]);
+		assert.equal(calls.length, 1);
+	});
+
+	await t.test("数据库报错时写请求转发上游", async () => {
+		const failingDb = new Proxy(
+			{},
+			{
+				get() {
+					return async () => {
+						throw new Error("turso down");
+					};
+				},
+			},
+		);
+		const localApi = createLocalApi({ db: failingDb, env: { BSB_DB_MODE: "fallback" } });
+		const payload = JSON.stringify({
+			videoID: "BV1xx411c7mu",
+			segments: [{ segment: [1, 2], category: "sponsor" }],
+		});
+		calls.length = 0;
+		const res = await handleBsbRequest({
+			request: new Request("https://mirror.example/api/skipSegments", {
+				method: "POST",
+				body: payload,
+				headers: { "content-type": "application/json" },
+			}),
+			env: { BSB_UPSTREAMS: "https://upstream.example" },
+			localApi,
+			requireLocalApi: true,
+		});
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get("x-bsb-data-source"), "upstream-fallback");
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].method, "POST");
+		assert.equal(calls[0].body, payload);
 	});
 });
 

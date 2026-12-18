@@ -713,11 +713,12 @@ export async function handleBsbRequest(context) {
 
 	const cacheable = isCacheableRead(method, url.pathname);
 	const skipCache = hasSkipCacheHeader(request);
+	const body =
+		method === "GET" || method === "HEAD" ? null : await request.arrayBuffer();
+	let dbFallback = false;
 
-	// 节点模式：/api/* 完全由本地层回应，上游只当数据源，绝不透传
+	// 节点模式：/api/* 优先由本地层回应；数据库不可用时兜底转发上游
 	if (localApi?.ownsApi && url.pathname.startsWith("/api/")) {
-		const body =
-			method === "GET" || method === "HEAD" ? null : await request.arrayBuffer();
 		const owned = await tryLocal(localApi, {
 			request,
 			url,
@@ -729,41 +730,12 @@ export async function handleBsbRequest(context) {
 			phase: "own",
 		});
 		if (owned) return owned;
-		return new Response(
-			JSON.stringify({
-				ok: false,
-				error: "local_api_unavailable",
-				endpoint: url.pathname,
-			}),
-			{
-				status: 502,
-				headers: {
-					"Content-Type": "application/json; charset=utf-8",
-					"Cache-Control": "no-store",
-					...corsHeaders(),
-				},
-			},
-		);
+		dbFallback = true;
 	}
 
-	// 声明为节点部署（如 Vercel）时，没有持久层就明确报错，而不是悄悄退化成透传代理
+	// 声明为节点部署（如 Vercel）时，没有持久层同样退化为上游转发兜底
 	if (!localApi && context.requireLocalApi) {
-		return new Response(
-			JSON.stringify({
-				ok: false,
-				error: "storage_not_configured",
-				detail:
-					"Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN; this deployment runs as a mirror node, not a proxy.",
-			}),
-			{
-				status: 503,
-				headers: {
-					"Content-Type": "application/json; charset=utf-8",
-					"Cache-Control": "no-store",
-					...corsHeaders(),
-				},
-			},
-		);
+		dbFallback = true;
 	}
 
 	const upstreams = resolveUpstreams(env, method, cacheable);
@@ -806,6 +778,9 @@ export async function handleBsbRequest(context) {
 			if (hit) {
 				const headers = new Headers(hit.headers);
 				headers.set("X-BSB-Cache", "hit");
+				if (dbFallback) {
+					headers.set("X-BSB-Data-Source", "upstream-fallback");
+				}
 				return new Response(hit.body, {
 					status: hit.status,
 					statusText: hit.statusText,
@@ -817,8 +792,6 @@ export async function handleBsbRequest(context) {
 		}
 	}
 
-	const body =
-		method === "GET" || method === "HEAD" ? null : await request.arrayBuffer();
 	const timeoutMs = getUpstreamTimeoutMs(env, cacheable, upstreams.length);
 	const upstreamHeaders = buildUpstreamHeaders(request);
 	const maxWaitMs = getUpstreamMaxWaitMs(env);
@@ -896,6 +869,9 @@ export async function handleBsbRequest(context) {
 			upstreamLabel: entry.label,
 			edgeCacheTtlSec,
 		});
+		if (dbFallback) {
+			response.headers.set("X-BSB-Data-Source", "upstream-fallback");
+		}
 		const storable =
 			edgeCache &&
 			cacheKey &&

@@ -2,7 +2,7 @@
 
 这不是代理。`/api/*` 的每一个响应都由本节点自己产生，数据来自 **Turso（libSQL）**；上游只作为**数据来源**（按需回一个 prefix 写进库）和**写入同步目标**（本地先落库，再中继给上游），不会把上游响应原样回给客户端。未实现的端点直接 `501 endpoint_not_implemented`，绝不透传。
 
-不配置 `TURSO_DATABASE_URL` 时，数据端点返回 `503 storage_not_configured`——宁可明确报错，也不悄悄退化成透传代理。
+不配置 `TURSO_DATABASE_URL`、配置非法或运行期数据库报错时，`/api/*` 兜底直接转发上游，响应带 `X-BSB-Data-Source: upstream-fallback`；数据库与上游都没配置时返回 `503 upstream_not_configured`。
 
 ## 部署
 
@@ -34,9 +34,9 @@
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `TURSO_DATABASE_URL` | `""` | `libsql://xxx.turso.io`（也接受 `https://`）；留空则拒绝数据端点 |
+| `TURSO_DATABASE_URL` | `""` | `libsql://xxx.turso.io`（也接受 `https://`）；留空则退化为上游转发兜底 |
 | `TURSO_AUTH_TOKEN` | `""` | `turso db tokens create <db>` 生成的 DB token |
-| `BSB_DB_MODE` | `fallback` | `off` 关闭持久层（数据端点将返回 503）；其余取值行为一致 |
+| `BSB_DB_MODE` | `fallback` | `off` 关闭持久层（退化为上游转发兜底）；其余取值行为一致 |
 | `BSB_DB_MAX_AGE_SEC` | `300` | 快照超过这个时间才回源刷新 |
 | `BSB_DB_TIMEOUT_MS` | `8000` | 数据库请求超时 |
 | `BSB_SURVIVAL_WRITES` | `true` | `local-first` 下仅控制“完全没配上游时是否允许写入”（`false` → `503`）；`relay-first` 下则是上游不可用时是否允许落库 |
