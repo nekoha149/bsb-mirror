@@ -1372,14 +1372,20 @@ export function createLocalApi({
 		return deny(pathname, method);
 	}
 
+	function upstreamHealth() {
+		return {
+			upstreamHealthy: lastRefresh ? lastRefresh.ok : null,
+			lastRefreshAt: lastRefresh ? lastRefresh.at : null,
+			lastRefreshPrefix: lastRefresh ? lastRefresh.prefix : null,
+		};
+	}
+
 	async function statusExtra() {
 		const stats = await db.getStats();
 		return {
 			storage: "turso",
 			...stats,
-			upstreamHealthy: lastRefresh ? lastRefresh.ok : null,
-			lastRefreshAt: lastRefresh ? lastRefresh.at : null,
-			lastRefreshPrefix: lastRefresh ? lastRefresh.prefix : null,
+			...upstreamHealth(),
 		};
 	}
 
@@ -1388,6 +1394,7 @@ export function createLocalApi({
 		mode,
 		describe,
 		statusExtra,
+		upstreamHealth,
 		ownApi,
 		db,
 		flushPendingWrites,
@@ -1448,7 +1455,15 @@ export function createLocalApiFromEnv(env = {}, deps = {}) {
 			timeoutMs:
 				Number(env.BSB_DB_TIMEOUT_MS) > 0 ? Number(env.BSB_DB_TIMEOUT_MS) : undefined,
 		});
-	const db = deps.db || createMirrorDb(driver, { now: deps.now });
+	const db =
+		deps.db ||
+		createMirrorDb(driver, {
+			now: deps.now,
+			statsCacheTtlSec:
+				typeof env.BSB_STATS_CACHE_SEC === "string" && env.BSB_STATS_CACHE_SEC.trim()
+					? Number(env.BSB_STATS_CACHE_SEC)
+					: undefined,
+		});
 	return createLocalApi({
 		db,
 		env,

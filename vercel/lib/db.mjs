@@ -67,6 +67,9 @@ export const INDEX_STATEMENTS = [
 	`CREATE INDEX IF NOT EXISTS idx_local_segments_prefix ON local_segments(prefix)`,
 	`CREATE INDEX IF NOT EXISTS idx_local_segments_video ON local_segments(video_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_local_segments_sync ON local_segments(sync_state, time_submitted)`,
+	`CREATE INDEX IF NOT EXISTS idx_local_segments_prefix_hidden ON local_segments(prefix, hidden, time_submitted)`,
+	`CREATE INDEX IF NOT EXISTS idx_local_segments_video_hidden ON local_segments(video_id, hidden, time_submitted)`,
+	`CREATE INDEX IF NOT EXISTS idx_local_votes_sync ON local_votes(sync_state, updated_at)`,
 ];
 
 export const SCHEMA_STATEMENTS = [...TABLE_STATEMENTS, ...INDEX_STATEMENTS];
@@ -156,10 +159,38 @@ export function segmentRowToApi(row) {
 
 const SNAPSHOT_COLUMNS = "payload_gz, etag, updated_at, item_count";
 const LOCAL_SEGMENT_COLUMNS = "*";
+const STATS_CACHE_KEY = "stats_cache";
+const DEFAULT_STATS_CACHE_TTL_SEC = 60;
 
 export function createMirrorDb(driver, options = {}) {
 	const now = options.now || (() => Date.now());
 	let schemaReady = null;
+	const parsedStatsCacheTtl = Number(
+		options.statsCacheTtlSec ?? DEFAULT_STATS_CACHE_TTL_SEC,
+	);
+	const statsCacheTtlMs =
+		Number.isFinite(parsedStatsCacheTtl) && parsedStatsCacheTtl > 0
+			? parsedStatsCacheTtl * 1000
+			: 0;
+	let statsCache = null;
+
+	function invalidateStatsMemory() {
+		if (statsCacheTtlMs > 0) statsCache = null;
+	}
+
+	function statsInvalidationStatements() {
+		if (statsCacheTtlMs <= 0) return [];
+		invalidateStatsMemory();
+		return [{ sql: "DELETE FROM meta WHERE key = ?", args: [STATS_CACHE_KEY] }];
+	}
+
+	async function runInvalidatingStats(sql, args) {
+		const statements = [{ sql, args }];
+		if (statsCacheTtlMs > 0) {
+			statements.push(...statsInvalidationStatements());
+		}
+		await driver.batchRun(statements);
+	}
 
 	async function addMissingColumns(statements) {
 		if (statements.length === 0) return 0;
@@ -367,10 +398,12 @@ export function createMirrorDb(driver, options = {}) {
 	async function insertLocalSegment(segment) {
 		await ensureSchema();
 		const timestamp = segment.timeSubmitted ?? now();
-		await driver.batchRun([
+		const statements = [
 			localSegmentInsertStatement(segment, timestamp),
 			bumpLocalRevisionStatement(),
-		]);
+			...statsInvalidationStatements(),
+		];
+		await driver.batchRun(statements);
 		return { ...segment, timeSubmitted: timestamp };
 	}
 
@@ -382,6 +415,7 @@ export function createMirrorDb(driver, options = {}) {
 			localSegmentInsertStatement(segment, segment.timeSubmitted ?? timestamp),
 		);
 		statements.push(bumpLocalRevisionStatement());
+		statements.push(...statsInvalidationStatements());
 		// 一条事务写完：要么全进库，要么一条都不留
 		await driver.transactionRun(statements);
 		return list.map((segment) => ({
@@ -395,7 +429,7 @@ export function createMirrorDb(driver, options = {}) {
 		if (list.length === 0) return 0;
 		await ensureSchema();
 		const placeholders = list.map(() => "?").join(",");
-		await driver.run(
+		await runInvalidatingStats(
 			`UPDATE local_segments SET sync_state = 'synced', synced_at = ?, sync_error = ''
 			 WHERE uuid IN (${placeholders})`,
 			[timestamp, ...list],
@@ -408,7 +442,7 @@ export function createMirrorDb(driver, options = {}) {
 		if (list.length === 0) return 0;
 		await ensureSchema();
 		const placeholders = list.map(() => "?").join(",");
-		await driver.run(
+		await runInvalidatingStats(
 			`UPDATE local_segments SET sync_state = 'pending',
 				sync_attempts = sync_attempts + 1, sync_error = ?, synced_at = 0
 			 WHERE uuid IN (${placeholders})`,
@@ -466,7 +500,7 @@ export function createMirrorDb(driver, options = {}) {
 
 	async function markLocalVoteSynced(uuid, timestamp = now()) {
 		await ensureSchema();
-		await driver.run(
+		await runInvalidatingStats(
 			`UPDATE local_votes SET sync_state = 'synced', synced_at = ?, sync_error = '' WHERE uuid = ?`,
 			[timestamp, String(uuid)],
 		);
@@ -474,7 +508,7 @@ export function createMirrorDb(driver, options = {}) {
 
 	async function recordLocalVoteSyncFailure(uuid, error) {
 		await ensureSchema();
-		await driver.run(
+		await runInvalidatingStats(
 			`UPDATE local_votes SET sync_state = 'pending', sync_attempts = sync_attempts + 1,
 				sync_error = ? WHERE uuid = ?`,
 			[String(error || "upstream_unavailable").slice(0, 200), String(uuid)],
@@ -541,6 +575,7 @@ export function createMirrorDb(driver, options = {}) {
 		statements.push({
 			sql: "INSERT INTO meta (key, value) VALUES ('local_revision', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
 		});
+		statements.push(...statsInvalidationStatements());
 		await ensureSchema();
 		await driver.transactionRun(statements);
 		return { uuid, delta: nextDelta, changed: true };
@@ -611,8 +646,7 @@ export function createMirrorDb(driver, options = {}) {
 		);
 	}
 
-	async function getStats() {
-		await ensureSchema();
+	async function computeStats() {
 		const [endpoints, segments, votes, pending] = await driver.batchAll([
 			{
 				sql: `SELECT endpoint, COUNT(*) AS cnt, COALESCE(SUM(item_count), 0) AS items
@@ -642,6 +676,44 @@ export function createMirrorDb(driver, options = {}) {
 				votes: Number(pending[0]?.votes) || 0,
 			},
 		};
+	}
+
+	async function getStats() {
+		await ensureSchema();
+		const ts = now();
+		if (statsCacheTtlMs > 0) {
+			if (statsCache && ts - statsCache.at < statsCacheTtlMs) {
+				return statsCache.stats;
+			}
+			const rows = await driver.all("SELECT value FROM meta WHERE key = ?", [
+				STATS_CACHE_KEY,
+			]);
+			if (rows[0]) {
+				try {
+					const parsed = JSON.parse(String(rows[0].value));
+					const at = Number(parsed?.at) || 0;
+					if (parsed?.stats && ts >= at && ts - at < statsCacheTtlMs) {
+						statsCache = { at, stats: parsed.stats };
+						return parsed.stats;
+					}
+				} catch {
+					// 缓存损坏时重新统计
+				}
+			}
+		}
+		const stats = await computeStats();
+		if (statsCacheTtlMs > 0) {
+			statsCache = { at: ts, stats };
+			try {
+				await driver.run(
+					"INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+					[STATS_CACHE_KEY, JSON.stringify({ at: ts, stats })],
+				);
+			} catch {
+				// 缓存写失败不影响统计结果
+			}
+		}
+		return stats;
 	}
 
 	async function ping() {

@@ -666,9 +666,9 @@ export async function handleBsbRequest(context) {
 	if (method === "GET" || method === "HEAD") {
 		if (url.pathname === "/api/capabilities") {
 			let capsStats = null;
-			if (localApi?.statusExtra) {
+			if (localApi?.upstreamHealth) {
 				try {
-					capsStats = await localApi.statusExtra();
+					capsStats = localApi.upstreamHealth();
 				} catch {
 					capsStats = null;
 				}

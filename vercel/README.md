@@ -40,6 +40,7 @@
 | `BSB_DB_MAX_AGE_SEC` | `300` | 快照超过这个时间才回源刷新 |
 | `BSB_DB_TIMEOUT_MS` | `8000` | 数据库请求超时 |
 | `BSB_SURVIVAL_WRITES` | `true` | `local-first` 下仅控制“完全没配上游时是否允许写入”（`false` → `503`）；`relay-first` 下则是上游不可用时是否允许落库 |
+| `BSB_STATS_CACHE_SEC` | `60` | 状态统计结果的缓存秒数（`0` 关闭缓存） |
 | `BSB_RELAY_PATHS` | `""` | 逗号分隔的端点前缀；只有列在这里的端点才允许中继上游（默认全部拒绝） |
 | `BSB_WRITE_MODE` | `local-first` | `local-first`（先落库再同步上游）或 `relay-first`（旧行为：先中继，挂了才落库） |
 | `BSB_WRITE_RELAY_TIMEOUT_MS` | `3000` | 写完库后同步上游的单次超时；不影响已落库的写入 |

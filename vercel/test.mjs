@@ -1314,6 +1314,100 @@ test("BSB_UPSTREAM_MAX_WAIT_MS 限制整条上游链的总等待", async (t) => 
 	assert.equal(fastCalls.length, 2);
 });
 
+test("数据库读取优化：索引已建且统计结果走缓存", async (t) => {
+	const inner = createSqliteDriver();
+	let queries = 0;
+	const driver = {
+		...inner,
+		async all(sql, args) {
+			queries += 1;
+			return inner.all(sql, args);
+		},
+		async run(sql, args) {
+			queries += 1;
+			return inner.run(sql, args);
+		},
+		async batchAll(statements) {
+			queries += 1;
+			return inner.batchAll(statements);
+		},
+		async batchRun(statements) {
+			queries += 1;
+			return inner.batchRun(statements);
+		},
+		async transactionRun(statements) {
+			queries += 1;
+			return inner.transactionRun(statements);
+		},
+	};
+	let clock = 1_000_000;
+	const db = createMirrorDb(driver, { now: () => clock });
+	try {
+		await db.ensureSchema();
+		const indexes = await inner.all(
+			"SELECT name FROM sqlite_master WHERE type = 'index'",
+		);
+		const names = new Set(indexes.map((row) => String(row.name)));
+		for (const name of [
+			"idx_local_segments_prefix_hidden",
+			"idx_local_segments_video_hidden",
+			"idx_local_votes_sync",
+		]) {
+			assert.ok(names.has(name), `缺少索引 ${name}`);
+		}
+
+		await db.getStats();
+		queries = 0;
+		await db.getStats();
+		assert.equal(queries, 0, "TTL 内的第二次统计不应再查库");
+
+		await db.insertLocalSegmentsBatch([
+			{
+				uuid: "c".repeat(65),
+				prefix: videoPrefix4("BV1StatsCache"),
+				videoID: "BV1StatsCache",
+				cid: "",
+				category: "sponsor",
+				actionType: "skip",
+				startTime: 1,
+				endTime: 2,
+				syncState: "pending",
+				syncPayload: "{}",
+			},
+		]);
+		assert.equal((await db.getStats()).localSegments, 1);
+
+		clock += 61_000;
+		queries = 0;
+		await db.getStats();
+		assert.ok(queries > 0, "TTL 过期后应重新统计");
+	} finally {
+		inner.close();
+	}
+});
+
+test("capabilities 不再触发数据库统计", async () => {
+	const stack = createLocalStack();
+	const localApi = createLocalApi({
+		db: {
+			...stack.db,
+			async getStats() {
+				throw new Error("getStats should not be called");
+			},
+		},
+		env: { BSB_DB_MODE: "fallback" },
+	});
+	const res = await handleBsbRequest({
+		request: new Request("https://mirror.example/api/capabilities"),
+		env: {},
+		localApi,
+	});
+	assert.equal(res.status, 200);
+	const body = await res.json();
+	assert.equal(body.role, "mirror");
+	assert.equal(body.upstreamHealthy, null);
+});
+
 test("数据库未配置时保持纯代理行为", async () => {
 	assert.equal(createLocalApiFromEnv({}), null);
 	assert.equal(
